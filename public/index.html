@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SmartGuide AI — Assistive Navigation for Visually Impaired</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="mode-research">
+  <a class="skip-link" href="#main-guidance">Skip to navigation guidance</a>
+
+  <header class="topbar" role="banner">
+    <div class="brand">
+      <div class="brand-badge" aria-hidden="true">SG</div>
+      <div>
+        <h1>SmartGuide AI</h1>
+        <p class="subtitle">Dual-Layer Predictive Assistive Navigation</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <label class="control-pill" title="App display mode">
+        <span>Mode</span>
+        <select id="appModeSelect" aria-label="App display mode">
+          <option value="presentation">Presentation</option>
+          <option value="research" selected>Research</option>
+          <option value="developer">Developer</option>
+        </select>
+      </label>
+
+      <label class="control-pill" title="Voice & TTS Language">
+        <span>Lang</span>
+        <select id="languageSelect" aria-label="Guidance language">
+          <option value="en-US" selected>English</option>
+          <option value="kn-IN">ಕನ್ನಡ (Kannada)</option>
+        </select>
+      </label>
+
+      <button id="audioToggleBtn" class="btn btn-secondary" type="button" aria-pressed="true">
+        🔊 Audio: ON
+      </button>
+
+      <button id="sosBtn" class="btn btn-danger" type="button" title="Hold or click for Emergency SOS (F9)">
+        🆘 SOS
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Primary High-Contrast Guidance Banner -->
+    <section id="main-guidance" class="guidance-banner state-safe" aria-live="assertive" aria-atomic="true">
+      <div class="guidance-left">
+        <div id="actionBadge" class="action-badge">READY</div>
+        <div>
+          <div id="guidanceHeadline" class="guidance-headline">Start camera or simulation to begin obstacle guidance</div>
+          <div id="guidanceSubline" class="guidance-subline">Layer 1: GPS Routing &nbsp;|&nbsp; Layer 2: AI Vision + Corridor Risk</div>
+        </div>
+      </div>
+      <div class="guidance-actions">
+        <button id="voiceCmdBtn" class="btn btn-primary btn-lg" type="button" title="Speak a command (Shortcut: Space)">
+          🎙️ Speak Command
+        </button>
+        <button id="repeatBtn" class="btn btn-secondary btn-lg" type="button" title="Repeat last instruction (Shortcut: R)">
+          🔁 Repeat
+        </button>
+      </div>
+    </section>
+
+    <div class="grid-main">
+      <!-- Left Column: Layer 2 Local Vision & Corridor Perception -->
+      <section class="card vision-card" aria-label="Local AR Obstacle Perception">
+        <div class="card-header">
+          <div>
+            <h2>Layer 2 — Local Obstacle Perception</h2>
+            <p id="modelStatus" class="status-text">Loading local YOLOv8/COCO-SSD AI model...</p>
+          </div>
+          <div class="source-controls">
+            <button id="startCamBtn" class="btn btn-primary" type="button">📷 Live Camera</button>
+            <button id="stopCamBtn" class="btn btn-secondary" type="button" disabled>⏹ Stop</button>
+            <label class="btn btn-secondary file-btn">
+              📁 Photo / Video
+              <input id="mediaUploadInput" type="file" accept="image/*,video/*" hidden />
+            </label>
+            <button id="simToggleBtn" class="btn btn-accent" type="button">🧪 Demo Sim</button>
+          </div>
+        </div>
+
+        <div class="viewport-wrap">
+          <video id="cameraVideo" playsinline muted autoplay hidden></video>
+          <img id="uploadedImage" alt="Uploaded test scene" hidden />
+          <canvas id="overlayCanvas" width="640" height="480" aria-label="Obstacle detection and corridor overlay"></canvas>
+          <div id="viewportPlaceholder" class="viewport-placeholder">
+            <p>Choose <strong>Live Camera</strong>, upload a <strong>Photo / Video</strong>, or click <strong>Demo Sim</strong> to run real-time obstacle guidance.</p>
+          </div>
+        </div>
+
+        <!-- Corridor Clearance Bars (Left / Center / Right) -->
+        <div class="corridor-grid" aria-label="Safe Corridor Clearance Scores">
+          <div class="corridor-box">
+            <div class="corridor-label"><span>⬅ Left Corridor</span><strong id="leftScoreText">100%</strong></div>
+            <div class="bar-track"><div id="leftScoreBar" class="bar-fill safe" style="width: 100%"></div></div>
+          </div>
+          <div class="corridor-box">
+            <div class="corridor-label"><span>⬆ Center Path</span><strong id="centerScoreText">100%</strong></div>
+            <div class="bar-track"><div id="centerScoreBar" class="bar-fill safe" style="width: 100%"></div></div>
+          </div>
+          <div class="corridor-box">
+            <div class="corridor-label"><span>➡ Right Corridor</span><strong id="rightScoreText">100%</strong></div>
+            <div class="bar-track"><div id="rightScoreBar" class="bar-fill safe" style="width: 100%"></div></div>
+          </div>
+        </div>
+
+        <!-- Sequential Scan & Risk Settings -->
+        <div class="toggles-row">
+          <label class="switch-label">
+            <input id="sequentialScanToggle" type="checkbox" checked />
+            <span>Sequential Scan (announce 1 top hazard at a time)</span>
+          </label>
+          <label class="switch-label">
+            <input id="beepsToggle" type="checkbox" checked />
+            <span>Proximity Audio Beeps</span>
+          </label>
+          <label class="switch-label">
+            <span>Sensitivity</span>
+            <input id="confSlider" type="range" min="0.25" max="0.75" step="0.05" value="0.45" />
+            <span id="confValue">0.45</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Right Column: Layer 1 Global GPS & OSM Routing -->
+      <section class="card nav-card" aria-label="Global GPS Walking Navigation">
+        <div class="card-header">
+          <div>
+            <h2>Layer 1 — GPS &amp; Walking Route</h2>
+            <p id="gpsStatusText" class="status-text">GPS: Waiting for fix or demo origin</p>
+          </div>
+          <div class="gps-actions">
+            <button id="gpsBtn" class="btn btn-secondary" type="button">📍 Use GPS</button>
+            <button id="demoGpsBtn" class="btn btn-secondary" type="button" title="Use sample location if indoors without GPS">🏙️ Demo GPS</button>
+          </div>
+        </div>
+
+        <form id="routeForm" class="search-row">
+          <input id="destInput" type="text" placeholder="Enter destination (e.g., Hospital, Metro Station)..." aria-label="Destination search" />
+          <button class="btn btn-primary" type="submit">Route</button>
+        </form>
+
+        <div class="quick-chips" aria-label="Quick destination presets">
+          <button class="chip" type="button" data-query="hospital">🏥 Nearest Hospital</button>
+          <button class="chip" type="button" data-query="pharmacy">💊 Pharmacy</button>
+          <button class="chip" type="button" data-query="bus stop">🚌 Bus Stop</button>
+          <button id="clearRouteBtn" class="chip chip-muted" type="button">✖ Clear Route</button>
+        </div>
+
+        <div id="geocodeChoices" class="geocode-choices" hidden></div>
+
+        <div class="minimap-wrap">
+          <canvas id="minimapCanvas" width="420" height="240" aria-label="OpenStreetMap walking route mini-map"></canvas>
+          <div class="osm-attr">Map data © OpenStreetMap contributors | Routing: OSRM</div>
+        </div>
+
+        <div class="route-summary">
+          <div id="routeTurnCard" class="route-turn-card">
+            <span class="turn-tag">NEXT STEP</span>
+            <strong id="nextTurnText">No active route — local obstacle guidance active</strong>
+            <span id="routeMetaText" class="route-meta">Say "Take me to [place]" or enter a destination above.</span>
+          </div>
+          <div class="route-step-controls">
+            <button id="prevStepBtn" class="btn btn-secondary" type="button" disabled>◀ Prev Step</button>
+            <button id="nextStepBtn" class="btn btn-secondary" type="button" disabled>Next Step ▶</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Research / Developer Metrics & Tracked Objects -->
+    <section class="card research-panel" aria-label="Evaluation Metrics and Obstacle Telemetry">
+      <div class="card-header">
+        <div>
+          <h2>Evaluation &amp; Telemetry (Research / Developer)</h2>
+          <p class="status-text">Live perception metrics, tracked obstacle table, and IEEE/JSON report export</p>
+        </div>
+        <div class="eval-actions">
+          <button id="exportReportBtn" class="btn btn-primary" type="button">📊 Export Evaluation Report</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi"><span class="kpi-label">FPS</span><strong id="kpiFps">0.0</strong></div>
+        <div class="kpi"><span class="kpi-label">Inference</span><strong id="kpiLatency">0 ms</strong></div>
+        <div class="kpi"><span class="kpi-label">Nearest Obstacle</span><strong id="kpiDistance">-- m</strong></div>
+        <div class="kpi"><span class="kpi-label">Min TTC</span><strong id="kpiTtc">-- s</strong></div>
+        <div class="kpi"><span class="kpi-label">Risk Level</span><strong id="kpiRisk">SAFE</strong></div>
+        <div class="kpi"><span class="kpi-label">Voice Alerts</span><strong id="kpiAlerts">0</strong></div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="obs-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Class</th>
+              <th>Confidence</th>
+              <th>Corridor</th>
+              <th>Est. Distance</th>
+              <th>TTC</th>
+              <th>Risk</th>
+            </tr>
+          </thead>
+          <tbody id="obstacleTableBody">
+            <tr><td colspan="7" class="empty-row">No obstacles currently tracked.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="dev-console" id="devConsolePanel">
+        <h3>Developer Log &amp; Voice Transcript</h3>
+        <div id="eventLog" class="event-log" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Local vendor bundles served from node_modules -->
+  <script src="/vendor/tfjs/tf.min.js"></script>
+  <script src="/vendor/coco-ssd/coco-ssd.min.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

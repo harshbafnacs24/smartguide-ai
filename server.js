@@ -1,0 +1,261 @@
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const https = require('https');
+const os = require('os');
+const express = require('express');
+
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+const HTTPS_PORT = Number(process.env.HTTPS_PORT || 3443);
+const USE_HTTPS = process.argv.includes('--https');
+
+const ROOT_DIR = __dirname;
+const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
+const LOGS_DIR = path.join(ROOT_DIR, 'logs');
+const LOCAL_MODEL_DIR = path.join(PUBLIC_DIR, 'models', 'lite_mobilenet_v2');
+
+fs.mkdirSync(LOGS_DIR, { recursive: true });
+
+app.use(express.json({ limit: '2mb' }));
+app.use(express.static(PUBLIC_DIR));
+
+// Serve browser-ready TFJS & COCO-SSD bundles from node_modules so no CDN is required
+app.use('/vendor/tfjs', express.static(path.join(ROOT_DIR, 'node_modules', '@tensorflow', 'tfjs', 'dist')));
+app.use('/vendor/coco-ssd', express.static(path.join(ROOT_DIR, 'node_modules', '@tensorflow-models', 'coco-ssd', 'dist')));
+
+let lastNominatimRequestMs = 0;
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function bearingDegrees(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const toDeg = (rad) => (rad * 180) / Math.PI;
+  const y = Math.sin(toRad(lon2 - lon1)) * Math.cos(toRad(lat2));
+  const x =
+    Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
+    Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(toRad(lon2 - lon1));
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+function compassDirection(deg) {
+  const dirs = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
+  return dirs[Math.round(deg / 45) % 8];
+}
+
+function getLanIps() {
+  const interfaces = os.networkInterfaces();
+  const ips = [];
+  for (const list of Object.values(interfaces)) {
+    for (const iface of list || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        ips.push(iface.address);
+      }
+    }
+  }
+  return ips;
+}
+
+app.get('/api/health', (_req, res) => {
+  const hasLocalModel = fs.existsSync(path.join(LOCAL_MODEL_DIR, 'model.json'));
+  res.json({
+    ok: true,
+    https: USE_HTTPS,
+    hasLocalModel,
+    localModelUrl: hasLocalModel ? '/models/lite_mobilenet_v2/model.json' : null,
+    lanIps: getLanIps(),
+    port: USE_HTTPS ? HTTPS_PORT : PORT
+  });
+});
+
+// Nominatim geocoding proxy with 50 km GPS viewbox bias and 1 req/s rate guard
+app.get('/api/geocode', async (req, res) => {
+  const query = String(req.query.q || '').trim();
+  if (!query) {
+    return res.status(400).json({ error: 'Missing query parameter q' });
+  }
+
+  const now = Date.now();
+  const waitMs = Math.max(0, 1050 - (now - lastNominatimRequestMs));
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  lastNominatimRequestMs = Date.now();
+
+  const params = new URLSearchParams({
+    q: query,
+    format: 'jsonv2',
+    limit: '5',
+    addressdetails: '1'
+  });
+
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+  if (Number.isFinite(lat) && Number.isFinite(lon)) {
+    // ~50 km viewbox around user's current GPS coordinates
+    const dLat = 0.45;
+    const dLon = 0.45 / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+    params.set('viewbox', `${(lon - dLon).toFixed(5)},${(lat + dLat).toFixed(5)},${(lon + dLon).toFixed(5)},${(lat - dLat).toFixed(5)}`);
+  }
+
+  try {
+    const response = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
+      headers: {
+        'User-Agent': 'SmartGuideAI-Web/1.0 (assistive-navigation-project)',
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!response.ok) {
+      return res.status(502).json({ error: `Nominatim error ${response.status}` });
+    }
+    const items = await response.json();
+    const results = items.map((item) => ({
+      name: item.display_name,
+      shortName: item.name || item.display_name.split(',')[0],
+      lat: Number(item.lat),
+      lon: Number(item.lon),
+      type: item.type || item.class || 'place'
+    }));
+    res.json({ results });
+  } catch (err) {
+    res.status(502).json({ error: 'Geocoding unavailable (offline or timed out)', detail: err.message });
+  }
+});
+
+// OSRM foot routing proxy with automatic straight-line offline fallback
+app.get('/api/route', async (req, res) => {
+  const fromLat = Number(req.query.fromLat);
+  const fromLon = Number(req.query.fromLon);
+  const toLat = Number(req.query.toLat);
+  const toLon = Number(req.query.toLon);
+
+  if (![fromLat, fromLon, toLat, toLon].every(Number.isFinite)) {
+    return res.status(400).json({ error: 'Invalid coordinates' });
+  }
+
+  const osrmUrl = `https://router.project-osrm.org/route/v1/foot/${fromLon},${fromLat};${toLon},${toLat}?overview=full&geometries=geojson&steps=true`;
+
+  try {
+    const response = await fetch(osrmUrl, {
+      headers: { 'User-Agent': 'SmartGuideAI-Web/1.0' },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!response.ok) {
+      throw new Error(`OSRM HTTP ${response.status}`);
+    }
+    const data = await response.json();
+    const route = data.routes && data.routes[0];
+    if (!route) {
+      throw new Error('No walking route returned');
+    }
+
+    const steps = [];
+    for (const leg of route.legs || []) {
+      for (const step of leg.steps || []) {
+        const m = step.maneuver || {};
+        const modifier = m.modifier ? ` ${m.modifier}` : '';
+        const type = m.type || 'continue';
+        const road = step.name ? ` onto ${step.name}` : '';
+        let instruction = `${type}${modifier}${road}`.trim();
+        if (type === 'depart') instruction = `Head${modifier || ' forward'}${road}`;
+        if (type === 'turn') instruction = `Turn${modifier}${road}`;
+        if (type === 'arrive') instruction = 'You have arrived at your destination';
+
+        steps.push({
+          instruction,
+          distanceMeters: Math.round(step.distance || 0),
+          durationSeconds: Math.round(step.duration || 0),
+          location: m.location ? { lon: m.location[0], lat: m.location[1] } : null
+        });
+      }
+    }
+
+    return res.json({
+      isApproximate: false,
+      provider: 'OSRM Foot',
+      distanceMeters: Math.round(route.distance),
+      durationSeconds: Math.round(route.duration),
+      coordinates: route.geometry.coordinates.map(([lon, lat]) => [lat, lon]),
+      steps
+    });
+  } catch (err) {
+    // Straight-line approximate fallback (mirrors SmartGuide-AI fallback behavior)
+    const dist = Math.round(haversineMeters(fromLat, fromLon, toLat, toLon));
+    const bearing = Math.round(bearingDegrees(fromLat, fromLon, toLat, toLon));
+    const dir = compassDirection(bearing);
+    return res.json({
+      isApproximate: true,
+      provider: 'Offline Straight-Line Fallback',
+      fallbackReason: err.message,
+      distanceMeters: dist,
+      durationSeconds: Math.round(dist / 1.2),
+      coordinates: [
+        [fromLat, fromLon],
+        [toLat, toLon]
+      ],
+      steps: [
+        {
+          instruction: `Approximate route: walk ${dir} (${bearing} degrees) for ${dist} meters`,
+          distanceMeters: dist,
+          durationSeconds: Math.round(dist / 1.2),
+          location: { lat: toLat, lon: toLon }
+        },
+        {
+          instruction: 'Destination ahead',
+          distanceMeters: 0,
+          durationSeconds: 0,
+          location: { lat: toLat, lon: toLon }
+        }
+      ]
+    });
+  }
+});
+
+app.post('/api/telemetry', (req, res) => {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const filePath = path.join(LOGS_DIR, `evaluation_${stamp}.json`);
+  fs.writeFileSync(filePath, JSON.stringify(req.body || {}, null, 2), 'utf8');
+  res.json({ saved: true, file: path.basename(filePath) });
+});
+
+app.post('/api/sos', (req, res) => {
+  const entry = {
+    timestamp: new Date().toISOString(),
+    ...(req.body || {})
+  };
+  const filePath = path.join(LOGS_DIR, 'emergency_share.jsonl');
+  fs.appendFileSync(filePath, JSON.stringify(entry) + '\n', 'utf8');
+  res.json({ logged: true, entry });
+});
+
+function startServer() {
+  if (USE_HTTPS) {
+    const selfsigned = require('selfsigned');
+    const attrs = [{ name: 'commonName', value: 'SmartGuide-AI' }];
+    const pems = selfsigned.generate(attrs, { days: 30, keySize: 2048 });
+    https.createServer({ key: pems.private, cert: pems.cert }, app).listen(HTTPS_PORT, '0.0.0.0', () => {
+      console.log(`SmartGuide AI (HTTPS) running:`);
+      console.log(`  Local: https://localhost:${HTTPS_PORT}`);
+      for (const ip of getLanIps()) {
+        console.log(`  Phone (same Wi-Fi): https://${ip}:${HTTPS_PORT}`);
+      }
+    });
+    return;
+  }
+
+  http.createServer(app).listen(PORT, '0.0.0.0', () => {
+    console.log(`SmartGuide AI running at http://localhost:${PORT}`);
+  });
+}
+
+startServer();

@@ -1,0 +1,16 @@
+{
+  "name": "smartguide-blind-nav",
+  "version": "1.0.0",
+  "description": "SmartGuide AI - Browser-based predictive assistive navigation for visually impaired users",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "https": "node server.js --https"
+  },
+  "dependencies": {
+    "@tensorflow-models/coco-ssd": "^2.2.3",
+    "@tensorflow/tfjs": "^4.22.0",
+    "express": "^5.1.0",
+    "selfsigned": "^2.4.1"
+  }
+}
