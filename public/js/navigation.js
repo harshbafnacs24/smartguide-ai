@@ -1,5 +1,16 @@
 // Layer 1 — Global GPS, Nominatim Search, OSRM Walking Route & OSM Mini-Map
 
+export function haversineMeters(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
 export class GlobalNavigationManager {
   constructor({ canvas, onStatus, onRouteUpdate, onChoices, onLog }) {
     this.canvas = canvas;
@@ -27,6 +38,36 @@ export class GlobalNavigationManager {
     return this.origin;
   }
 
+  startWatchingGps() {
+    if (!('geolocation' in navigator) || this.watchId !== null) return;
+    this.watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        this.origin = {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          label: 'Live GPS'
+        };
+        this.onStatus(
+          `GPS Fix: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${Math.round(pos.coords.accuracy)}m)`
+        );
+        this.checkAutoAdvanceTurn();
+        this.drawMiniMap();
+      },
+      () => {},
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+    );
+  }
+
+  checkAutoAdvanceTurn() {
+    if (!this.route || !this.origin) return;
+    const step = this.getCurrentInstruction();
+    if (!step || !step.location) return;
+    const dist = haversineMeters(this.origin.lat, this.origin.lon, step.location.lat, step.location.lon);
+    if (dist <= 22 && this.currentStepIndex < this.route.steps.length - 1) {
+      this.nextStep();
+    }
+  }
+
   requestLiveGps() {
     if (!('geolocation' in navigator)) {
       this.onStatus('Geolocation not supported; using Demo GPS');
@@ -46,6 +87,7 @@ export class GlobalNavigationManager {
             `GPS Fix: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${Math.round(pos.coords.accuracy)}m)`
           );
           this.onLog(`GPS acquired: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)}`);
+          this.startWatchingGps();
           this.drawMiniMap();
           resolve(this.origin);
         },
@@ -58,9 +100,9 @@ export class GlobalNavigationManager {
     });
   }
 
-  async searchAndRoute(query) {
+  async searchCandidates(query) {
     const clean = String(query || '').trim();
-    if (!clean) return null;
+    if (!clean) return [];
 
     if (!this.origin) {
       await this.requestLiveGps();
@@ -77,34 +119,52 @@ export class GlobalNavigationManager {
       const res = await fetch(`/api/geocode?${params.toString()}`);
       const data = await res.json();
       if (!res.ok || !data.results || data.results.length === 0) {
-        this.onLog(`Geocode found no results for "${clean}". Creating approximate target.`);
-        // Offline / fallback approximate destination ~300m north-east
-        const fallbackDest = {
+        return [
+          {
+            shortName: clean,
+            name: `${clean} (Approximate offline target)`,
+            lat: this.origin.lat + 0.0022,
+            lon: this.origin.lon + 0.0018
+          }
+        ];
+      }
+      return data.results.slice(0, 3);
+    } catch (_err) {
+      return [
+        {
           shortName: clean,
-          name: `${clean} (Approximate offline target)`,
+          name: `${clean} (Offline target)`,
           lat: this.origin.lat + 0.0022,
           lon: this.origin.lon + 0.0018
-        };
-        this.onChoices([]);
-        return await this.routeTo(fallbackDest);
-      }
-
-      if (data.results.length > 1) {
-        this.onChoices(data.results.slice(0, 4));
-      } else {
-        this.onChoices([]);
-      }
-      return await this.routeTo(data.results[0]);
-    } catch (err) {
-      this.onLog(`Search failed (${err.message}). Using offline fallback target.`);
-      const fallbackDest = {
-        shortName: clean,
-        name: `${clean} (Offline target)`,
-        lat: this.origin.lat + 0.0022,
-        lon: this.origin.lon + 0.0018
-      };
-      return await this.routeTo(fallbackDest);
+        }
+      ];
     }
+  }
+
+  async searchAndRoute(query) {
+    const candidates = await this.searchCandidates(query);
+    if (!candidates.length) return null;
+    if (candidates.length > 1) {
+      this.onChoices(candidates);
+    } else {
+      this.onChoices([]);
+    }
+    return await this.routeTo(candidates[0]);
+  }
+
+  getRemainingSummary() {
+    if (!this.route || !this.route.steps.length) return null;
+    const remainingSteps = this.route.steps.slice(this.currentStepIndex);
+    const remainingMeters = remainingSteps.reduce((acc, s) => acc + (s.distanceMeters || 0), 0);
+    const remainingMinutes = Math.max(1, Math.round(remainingMeters / 72));
+    return {
+      destinationName: this.destination?.shortName || 'destination',
+      remainingMeters,
+      remainingMinutes,
+      stepsLeft: remainingSteps.length,
+      currentStep: this.getCurrentInstruction(),
+      nextStep: this.route.steps[this.currentStepIndex + 1] || null
+    };
   }
 
   async routeTo(dest) {

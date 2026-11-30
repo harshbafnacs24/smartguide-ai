@@ -32,11 +32,13 @@ export class RiskEngine {
     this.tracks = [];
     this.announcedTrackIds = new Set();
     this.lastScanAdvanceMs = 0;
+    this.latestDecision = null;
   }
 
   reset() {
     this.tracks = [];
     this.announcedTrackIds.clear();
+    this.latestDecision = null;
   }
 
   estimateDistanceMeters(bbox, frameWidth, frameHeight, label) {
@@ -155,6 +157,96 @@ export class RiskEngine {
     return { riskLevel, riskScore };
   }
 
+  formatCleanMeters(meters) {
+    if (meters < 1.5) return `${meters.toFixed(1)} meters`;
+    return `${Math.round(meters)} meters`;
+  }
+
+  describeSceneCalm(isKannada = false) {
+    if (!this.tracks || this.tracks.length === 0) {
+      return isKannada ? 'ಮುಂದೆ ದಾರಿ ಸ್ಪಷ್ಟವಾಗಿದೆ.' : 'Path ahead is clear.';
+    }
+    const primary = this.tracks[0];
+    const dist = this.formatCleanMeters(primary.distanceMeters);
+    if (isKannada) {
+      return `ಮುಂದೆ ${dist} ದೂರದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.`;
+    }
+    const where = primary.zone === 'Center' ? 'ahead' : `on your ${primary.zone.toLowerCase()}`;
+    if (this.tracks.length === 1) {
+      return `${primary.label} ${dist} ${where}.`;
+    }
+    const second = this.tracks[1];
+    const secondWhere = second.zone === 'Center' ? 'ahead' : `on your ${second.zone.toLowerCase()}`;
+    return `${primary.label} ${dist} ${where}, and ${second.label} ${secondWhere}.`;
+  }
+
+  answerYesNoQuestion(questionKind, sourceActive, isKannada = false) {
+    if (!sourceActive) {
+      return isKannada
+        ? 'ಇಲ್ಲ, ಕ್ಯಾಮೆರಾ ಆಫ್ ಆಗಿದೆ. ಸ್ಟಾರ್ಟ್ ಲೈವ್ ಕ್ಯಾಮ್ ಎಂದು ಹೇಳಿ.'
+        : 'Camera is off. Say start live cam first.';
+    }
+
+    const vehicleClasses = new Set(['car', 'bus', 'truck', 'motorcycle', 'bicycle']);
+    const vehicles = this.tracks.filter((t) => vehicleClasses.has(t.label));
+    const decision = this.latestDecision;
+    const corridors = decision ? decision.corridors : { Left: 100, Center: 100, Right: 100 };
+
+    const whereText = (t) => (t.zone === 'Center' ? 'ahead' : `on your ${t.zone.toLowerCase()}`);
+
+    if (questionKind === 'TRAFFIC_FREE') {
+      if (vehicles.length === 0) {
+        return isKannada ? 'ಹೌದು, ಟ್ರಾಫಿಕ್ ಮುಕ್ತವಾಗಿದೆ.' : 'Yes, traffic is free.';
+      }
+      const v = vehicles[0];
+      return isKannada
+        ? `ಇಲ್ಲ, ${this.formatCleanMeters(v.distanceMeters)} ದೂರದಲ್ಲಿ ವಾಹನ ಇದೆ.`
+        : `No, ${v.label} ${this.formatCleanMeters(v.distanceMeters)} ${whereText(v)}.`;
+    }
+
+    if (questionKind === 'ANY_TRAFFIC') {
+      if (vehicles.length > 0) {
+        const v = vehicles[0];
+        return isKannada
+          ? `ಹೌದು, ${this.formatCleanMeters(v.distanceMeters)} ದೂರದಲ್ಲಿ ವಾಹನ ಇದೆ.`
+          : `Yes, ${v.label} ${this.formatCleanMeters(v.distanceMeters)} ${whereText(v)}.`;
+      }
+      return isKannada ? 'ಇಲ್ಲ, ಯಾವುದೇ ವಾಹನ ಕಾಣಿಸುತ್ತಿಲ್ಲ.' : 'No, no vehicles detected.';
+    }
+
+    if (questionKind === 'SIDE_CLEAR_LEFT' || questionKind === 'SIDE_CLEAR_RIGHT') {
+      const side = questionKind === 'SIDE_CLEAR_LEFT' ? 'Left' : 'Right';
+      const sideBlocker = this.tracks.find((t) => t.zone === side && t.distanceMeters <= 2.8);
+      if (!sideBlocker && corridors[side] >= 70) {
+        return `Yes, ${side.toLowerCase()} is clear.`;
+      }
+      return sideBlocker
+        ? `No, ${sideBlocker.label} ${this.formatCleanMeters(sideBlocker.distanceMeters)} on your ${side.toLowerCase()}.`
+        : `No, ${side.toLowerCase()} is blocked.`;
+    }
+
+    if (questionKind === 'PATH_CLEAR') {
+      const centerBlocker = this.tracks.find((t) => t.zone === 'Center' && t.distanceMeters <= 2.8);
+      if (!centerBlocker && corridors.Center >= 70 && (!decision || decision.severity !== 'danger')) {
+        return isKannada ? 'ಹೌದು, ಮುಂದೆ ದಾರಿ ಸುರಕ್ಷಿತವಾಗಿದೆ.' : 'Yes, path ahead is clear.';
+      }
+      const blocker = centerBlocker || this.tracks[0];
+      return blocker
+        ? `No, ${blocker.label} ${this.formatCleanMeters(blocker.distanceMeters)} ${whereText(blocker)}.`
+        : 'No, obstacle ahead.';
+    }
+
+    if (questionKind === 'ANY_OBSTACLE') {
+      if (this.tracks.length === 0) {
+        return isKannada ? 'ಇಲ್ಲ, ಮುಂದೆ ಯಾವುದೇ ಅಡಚಣೆ ಇಲ್ಲ.' : 'No, nothing detected ahead.';
+      }
+      const top = this.tracks[0];
+      return `Yes, ${top.label} ${this.formatCleanMeters(top.distanceMeters)} ${whereText(top)}.`;
+    }
+
+    return this.describeSceneCalm(isKannada);
+  }
+
   evaluateDecision(tracks, nowMs) {
     const corridorPenalty = { Left: 0, Center: 0, Right: 0 };
     for (const t of tracks) {
@@ -173,45 +265,44 @@ export class RiskEngine {
 
     let action = 'CONTINUE';
     let severity = 'safe';
-    let messageEn = 'Path clear ahead';
-    let messageKn = 'ಮುಂದೆ ದಾರಿ ಸುರಕ್ಷಿತವಾಗಿದೆ';
+    let messageEn = 'Path clear.';
+    let messageKn = 'ಮುಂದೆ ದಾರಿ ಸುರಕ್ಷಿತವಾಗಿದೆ.';
 
     if (top && (top.riskLevel === 'DANGER' || (centerThreat && centerThreat.distanceMeters <= 1.2))) {
       const blocker = centerThreat || top;
-      const distStr = `${blocker.distanceMeters.toFixed(1)} meters`;
       if (leftScore >= 60 && leftScore >= rightScore + 15) {
         action = 'MOVE LEFT';
         severity = 'danger';
-        messageEn = `Stop! ${blocker.label} ${distStr} ahead. Move left.`;
-        messageKn = `ನಿಲ್ಲಿ! ${distStr} ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.`;
+        messageEn = `Stop. ${blocker.label} ahead. Move left.`;
+        messageKn = `ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.`;
       } else if (rightScore >= 60 && rightScore >= leftScore + 15) {
         action = 'MOVE RIGHT';
         severity = 'danger';
-        messageEn = `Stop! ${blocker.label} ${distStr} ahead. Move right.`;
-        messageKn = `ನಿಲ್ಲಿ! ${distStr} ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.`;
+        messageEn = `Stop. ${blocker.label} ahead. Move right.`;
+        messageKn = `ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.`;
       } else {
         action = 'STOP';
         severity = 'danger';
-        messageEn = `Stop! ${blocker.label} very close, ${distStr} ahead.`;
-        messageKn = `ನಿಲ್ಲಿ! ತುಂಬಾ ಹತ್ತಿರದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.`;
+        messageEn = `Stop. ${blocker.label} very close.`;
+        messageKn = `ನಿಲ್ಲಿ. ತುಂಬಾ ಹತ್ತಿರದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.`;
       }
     } else if (centerThreat && centerThreat.distanceMeters <= 2.8) {
       severity = 'caution';
-      const distStr = `${centerThreat.distanceMeters.toFixed(1)} meters`;
+      const distStr = this.formatCleanMeters(centerThreat.distanceMeters);
       if (leftScore >= rightScore) {
         action = 'SLIGHT LEFT';
-        messageEn = `Caution: ${centerThreat.label} ${distStr} ahead. Move slightly left.`;
-        messageKn = `ಎಚ್ಚರಿಕೆ: ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಸ್ವಲ್ಪ ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.`;
+        messageEn = `${centerThreat.label} ${distStr} ahead. Keep left.`;
+        messageKn = `ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಸ್ವಲ್ಪ ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.`;
       } else {
         action = 'SLIGHT RIGHT';
-        messageEn = `Caution: ${centerThreat.label} ${distStr} ahead. Move slightly right.`;
-        messageKn = `ಎಚ್ಚರಿಕೆ: ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಸ್ವಲ್ಪ ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.`;
+        messageEn = `${centerThreat.label} ${distStr} ahead. Keep right.`;
+        messageKn = `ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಸ್ವಲ್ಪ ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.`;
       }
     } else if (top && top.riskLevel === 'CAUTION') {
       severity = 'caution';
       action = 'CAUTION';
-      messageEn = `${top.label} on ${top.zone.toLowerCase()}, ${top.distanceMeters.toFixed(1)} meters`;
-      messageKn = `${top.zone === 'Left' ? 'ಎಡಭಾಗದಲ್ಲಿ' : 'ಬಲಭಾಗದಲ್ಲಿ'} ಅಡಚಣೆ ಇದೆ`;
+      messageEn = `${top.label} on your ${top.zone.toLowerCase()}.`;
+      messageKn = `${top.zone === 'Left' ? 'ಎಡಭಾಗದಲ್ಲಿ' : 'ಬಲಭಾಗದಲ್ಲಿ'} ಅಡಚಣೆ ಇದೆ.`;
     }
 
     // Sequential scan selection: prioritize unannounced danger/caution tracks cleanly
@@ -224,7 +315,7 @@ export class RiskEngine {
       }
     }
 
-    return {
+    const decision = {
       action,
       severity,
       messageEn,
@@ -236,5 +327,7 @@ export class RiskEngine {
       minTtcSeconds: minTtc < 90 ? minTtc : null,
       overallRisk: severity === 'danger' ? 'DANGER' : severity === 'caution' ? 'CAUTION' : 'SAFE'
     };
+    this.latestDecision = decision;
+    return decision;
   }
 }

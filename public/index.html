@@ -3,57 +3,64 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SmartGuide AI — Assistive Navigation for Visually Impaired</title>
+  <title>SmartGuide AI — Voice Navigation for the Visually Impaired</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body class="mode-research">
+<body>
   <a class="skip-link" href="#main-guidance">Skip to navigation guidance</a>
 
   <header class="topbar" role="banner">
     <div class="brand">
-      <div class="brand-badge" aria-hidden="true">SG</div>
+      <img src="/logo.svg" class="brand-logo" alt="SmartGuide AI Logo" width="46" height="46" />
       <div>
         <h1>SmartGuide AI</h1>
-        <p class="subtitle">Dual-Layer Predictive Assistive Navigation</p>
+        <p class="subtitle">Voice-First Assistive Navigation</p>
       </div>
     </div>
 
     <div class="topbar-controls">
-      <label class="control-pill" title="App display mode">
-        <span>Mode</span>
-        <select id="appModeSelect" aria-label="App display mode">
-          <option value="presentation">Presentation</option>
-          <option value="research" selected>Research</option>
-          <option value="developer">Developer</option>
-        </select>
-      </label>
-
-      <label class="control-pill" title="Voice & TTS Language">
-        <span>Lang</span>
+      <label class="control-pill" title="Voice &amp; Spoken Guidance Language">
+        <span>Language</span>
         <select id="languageSelect" aria-label="Guidance language">
           <option value="en-US" selected>English</option>
           <option value="kn-IN">ಕನ್ನಡ (Kannada)</option>
         </select>
       </label>
 
+      <button id="themeToggleBtn" class="btn btn-secondary" type="button" aria-pressed="false" title="Switch Light / Dark theme">
+        ☀️ Light
+      </button>
+
       <button id="audioToggleBtn" class="btn btn-secondary" type="button" aria-pressed="true">
         🔊 Audio: ON
       </button>
 
-      <button id="sosBtn" class="btn btn-danger" type="button" title="Hold or click for Emergency SOS (F9)">
+      <button id="sosBtn" class="btn btn-danger" type="button" title="Emergency SOS (Shortcut: F9)">
         🆘 SOS
       </button>
     </div>
   </header>
 
   <main class="layout">
-    <!-- Primary High-Contrast Guidance Banner -->
+    <!-- Giant One-Tap Activation for Blind / Hands-Free Voice-First Mode -->
+    <button id="handsFreeStartBtn" class="handsfree-hero" type="button" aria-pressed="false" aria-label="Tap once to start hands-free blind mode. Starts location and continuous interactive voice commands.">
+      <span class="handsfree-icon" aria-hidden="true">🎙️</span>
+      <span class="handsfree-copy">
+        <strong id="handsFreeTitle">Tap Anywhere Here Once for Hands-Free Blind Mode</strong>
+        <span id="handsFreeSubtitle">Turns on continuous voice conversation — say "Start live cam", "Take me to...", or "Is the traffic free?"</span>
+      </span>
+      <span id="handsFreePill" class="handsfree-pill">OFF</span>
+    </button>
+
+    <!-- Primary High-Contrast Guidance Banner (tap-to-talk) -->
     <section id="main-guidance" class="guidance-banner state-safe" aria-live="assertive" aria-atomic="true">
       <div class="guidance-left">
         <div id="actionBadge" class="action-badge">READY</div>
         <div>
-          <div id="guidanceHeadline" class="guidance-headline">Start camera or simulation to begin obstacle guidance</div>
-          <div id="guidanceSubline" class="guidance-subline">Layer 1: GPS Routing &nbsp;|&nbsp; Layer 2: AI Vision + Corridor Risk</div>
+          <div id="guidanceHeadline" class="guidance-headline">Tap anywhere once, then speak naturally</div>
+          <div id="guidanceSubline" class="guidance-subline">Interactive voice guide keeps answers short, calm, and one at a time</div>
+          <div id="voiceDialogueLine" class="voice-dialogue-line">Heard: —</div>
         </div>
       </div>
       <div class="guidance-actions">
@@ -67,16 +74,19 @@
     </section>
 
     <div class="grid-main">
-      <!-- Left Column: Layer 2 Local Vision & Corridor Perception -->
-      <section class="card vision-card" aria-label="Local AR Obstacle Perception">
+      <!-- Left Column: Layer 2 Local Obstacle Perception -->
+      <section class="card vision-card" aria-label="Local Obstacle Vision">
         <div class="card-header">
           <div>
-            <h2>Layer 2 — Local Obstacle Perception</h2>
-            <p id="modelStatus" class="status-text">Loading local YOLOv8/COCO-SSD AI model...</p>
+            <h2>Local Obstacle Vision</h2>
+            <p id="modelStatus" class="status-text">Loading local offline AI model...</p>
           </div>
           <div class="source-controls">
             <button id="startCamBtn" class="btn btn-primary" type="button">📷 Live Camera</button>
             <button id="stopCamBtn" class="btn btn-secondary" type="button" disabled>⏹ Stop</button>
+            <button id="previewToggleBtn" class="btn btn-secondary" type="button" aria-pressed="true" title="Hide camera feed while keeping AI detection active">
+              👁️ Preview: ON
+            </button>
             <label class="btn btn-secondary file-btn">
               📁 Photo / Video
               <input id="mediaUploadInput" type="file" accept="image/*,video/*" hidden />
@@ -89,36 +99,40 @@
           <video id="cameraVideo" playsinline muted autoplay hidden></video>
           <img id="uploadedImage" alt="Uploaded test scene" hidden />
           <canvas id="overlayCanvas" width="640" height="480" aria-label="Obstacle detection and corridor overlay"></canvas>
+          <div id="audioOnlyCover" class="audio-only-cover" hidden>
+            <div class="sonar-wrap" aria-hidden="true">
+              <div class="sonar-ring"></div>
+              <div class="sonar-ring delay"></div>
+              <div class="sonar-core">🔊</div>
+            </div>
+            <strong>Audio-Only Navigation Active</strong>
+            <span>Camera preview is hidden — AI obstacle detection is still scanning in the background.</span>
+          </div>
           <div id="viewportPlaceholder" class="viewport-placeholder">
-            <p>Choose <strong>Live Camera</strong>, upload a <strong>Photo / Video</strong>, or click <strong>Demo Sim</strong> to run real-time obstacle guidance.</p>
+            <p>Say <strong>"Start live cam"</strong> or <strong>"Start simulation"</strong> (or tap <strong>Live Camera</strong>) to scan obstacles ahead.</p>
           </div>
         </div>
 
         <!-- Corridor Clearance Bars (Left / Center / Right) -->
         <div class="corridor-grid" aria-label="Safe Corridor Clearance Scores">
           <div class="corridor-box">
-            <div class="corridor-label"><span>⬅ Left Corridor</span><strong id="leftScoreText">100%</strong></div>
+            <div class="corridor-label"><span>⬅ Left</span><strong id="leftScoreText">100%</strong></div>
             <div class="bar-track"><div id="leftScoreBar" class="bar-fill safe" style="width: 100%"></div></div>
           </div>
           <div class="corridor-box">
-            <div class="corridor-label"><span>⬆ Center Path</span><strong id="centerScoreText">100%</strong></div>
+            <div class="corridor-label"><span>⬆ Center</span><strong id="centerScoreText">100%</strong></div>
             <div class="bar-track"><div id="centerScoreBar" class="bar-fill safe" style="width: 100%"></div></div>
           </div>
           <div class="corridor-box">
-            <div class="corridor-label"><span>➡ Right Corridor</span><strong id="rightScoreText">100%</strong></div>
+            <div class="corridor-label"><span>➡ Right</span><strong id="rightScoreText">100%</strong></div>
             <div class="bar-track"><div id="rightScoreBar" class="bar-fill safe" style="width: 100%"></div></div>
           </div>
         </div>
 
-        <!-- Sequential Scan & Risk Settings -->
         <div class="toggles-row">
           <label class="switch-label">
-            <input id="sequentialScanToggle" type="checkbox" checked />
-            <span>Sequential Scan (announce 1 top hazard at a time)</span>
-          </label>
-          <label class="switch-label">
             <input id="beepsToggle" type="checkbox" checked />
-            <span>Proximity Audio Beeps</span>
+            <span>Proximity Beeps &amp; Vibration</span>
           </label>
           <label class="switch-label">
             <span>Sensitivity</span>
@@ -128,12 +142,12 @@
         </div>
       </section>
 
-      <!-- Right Column: Layer 1 Global GPS & OSM Routing -->
-      <section class="card nav-card" aria-label="Global GPS Walking Navigation">
+      <!-- Right Column: Layer 1 Interactive Voice Navigation -->
+      <section class="card nav-card" aria-label="Interactive Voice Walking Navigation">
         <div class="card-header">
           <div>
-            <h2>Layer 1 — GPS &amp; Walking Route</h2>
-            <p id="gpsStatusText" class="status-text">GPS: Waiting for fix or demo origin</p>
+            <h2>Voice Walking Navigation</h2>
+            <p id="gpsStatusText" class="status-text">GPS: Waiting for location</p>
           </div>
           <div class="gps-actions">
             <button id="gpsBtn" class="btn btn-secondary" type="button">📍 Use GPS</button>
@@ -142,15 +156,15 @@
         </div>
 
         <form id="routeForm" class="search-row">
-          <input id="destInput" type="text" placeholder="Enter destination (e.g., Hospital, Metro Station)..." aria-label="Destination search" />
-          <button class="btn btn-primary" type="submit">Route</button>
+          <input id="destInput" type="text" placeholder="Destination (or say 'Take me to...')" aria-label="Destination search" />
+          <button class="btn btn-primary" type="submit">Go</button>
         </form>
 
-        <div class="quick-chips" aria-label="Quick destination presets">
-          <button class="chip" type="button" data-query="hospital">🏥 Nearest Hospital</button>
+        <div class="quick-chips" aria-label="Voice command examples">
+          <button class="chip" type="button" data-query="hospital">🏥 Hospital</button>
           <button class="chip" type="button" data-query="pharmacy">💊 Pharmacy</button>
           <button class="chip" type="button" data-query="bus stop">🚌 Bus Stop</button>
-          <button id="clearRouteBtn" class="chip chip-muted" type="button">✖ Clear Route</button>
+          <button id="clearRouteBtn" class="chip chip-muted" type="button">✖ Clear</button>
         </div>
 
         <div id="geocodeChoices" class="geocode-choices" hidden></div>
@@ -162,63 +176,17 @@
 
         <div class="route-summary">
           <div id="routeTurnCard" class="route-turn-card">
-            <span class="turn-tag">NEXT STEP</span>
-            <strong id="nextTurnText">No active route — local obstacle guidance active</strong>
-            <span id="routeMetaText" class="route-meta">Say "Take me to [place]" or enter a destination above.</span>
+            <span class="turn-tag">CURRENT NAVIGATION STEP</span>
+            <strong id="nextTurnText">No active route</strong>
+            <span id="routeMetaText" class="route-meta">Say "Navigate" or "Take me to [place]", then ask "Next step" or "How far".</span>
           </div>
           <div class="route-step-controls">
-            <button id="prevStepBtn" class="btn btn-secondary" type="button" disabled>◀ Prev Step</button>
-            <button id="nextStepBtn" class="btn btn-secondary" type="button" disabled>Next Step ▶</button>
+            <button id="prevStepBtn" class="btn btn-secondary" type="button" disabled>◀ Prev</button>
+            <button id="nextStepBtn" class="btn btn-secondary" type="button" disabled>Next ▶</button>
           </div>
         </div>
       </section>
     </div>
-
-    <!-- Research / Developer Metrics & Tracked Objects -->
-    <section class="card research-panel" aria-label="Evaluation Metrics and Obstacle Telemetry">
-      <div class="card-header">
-        <div>
-          <h2>Evaluation &amp; Telemetry (Research / Developer)</h2>
-          <p class="status-text">Live perception metrics, tracked obstacle table, and IEEE/JSON report export</p>
-        </div>
-        <div class="eval-actions">
-          <button id="exportReportBtn" class="btn btn-primary" type="button">📊 Export Evaluation Report</button>
-        </div>
-      </div>
-
-      <div class="kpi-grid">
-        <div class="kpi"><span class="kpi-label">FPS</span><strong id="kpiFps">0.0</strong></div>
-        <div class="kpi"><span class="kpi-label">Inference</span><strong id="kpiLatency">0 ms</strong></div>
-        <div class="kpi"><span class="kpi-label">Nearest Obstacle</span><strong id="kpiDistance">-- m</strong></div>
-        <div class="kpi"><span class="kpi-label">Min TTC</span><strong id="kpiTtc">-- s</strong></div>
-        <div class="kpi"><span class="kpi-label">Risk Level</span><strong id="kpiRisk">SAFE</strong></div>
-        <div class="kpi"><span class="kpi-label">Voice Alerts</span><strong id="kpiAlerts">0</strong></div>
-      </div>
-
-      <div class="table-wrap">
-        <table class="obs-table">
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>Class</th>
-              <th>Confidence</th>
-              <th>Corridor</th>
-              <th>Est. Distance</th>
-              <th>TTC</th>
-              <th>Risk</th>
-            </tr>
-          </thead>
-          <tbody id="obstacleTableBody">
-            <tr><td colspan="7" class="empty-row">No obstacles currently tracked.</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="dev-console" id="devConsolePanel">
-        <h3>Developer Log &amp; Voice Transcript</h3>
-        <div id="eventLog" class="event-log" aria-live="polite"></div>
-      </div>
-    </section>
   </main>
 
   <!-- Local vendor bundles served from node_modules -->

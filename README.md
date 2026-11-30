@@ -29,7 +29,11 @@ npm run https
 ```
 The terminal prints your local network URL (e.g., `https://192.168.x.x:3443`). Open it in Chrome on your phone (accept the self-signed certificate warning once).
 
-## Keyboard Shortcuts
-- `Space`: Start voice command (*"Take me to hospital"*, *"Stop"*, *"Resume"*, *"Repeat"*)
+## Keyboard Shortcuts & Voice Commands
+- `Space`: Start voice command (or tap anywhere on screen once for Hands-Free Blind Mode)
+  - Camera: *"Start cam"*, *"Start live cam"*, *"Stop live cam"*, *"Start simulation"*
+  - Yes/No Decisions: *"Is the traffic free?"*, *"Is it safe to walk?"*, *"Can I go left?"*, *"Is anything ahead?"*
+  - Interactive Navigation: *"Navigate"*, *"Take me to hospital"*, *"Option 1"* / *"Nearest"*, *"How far"*, *"Overview"*, *"Next step"*, *"Cancel navigation"*
+  - Control: *"Pause"*, *"Resume"*, *"Repeat"*, *"What is ahead"*
 - `R`: Repeat last spoken instruction
 - `F9`: Trigger Emergency SOS log

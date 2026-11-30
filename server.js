@@ -221,13 +221,6 @@ app.get('/api/route', async (req, res) => {
   }
 });
 
-app.post('/api/telemetry', (req, res) => {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const filePath = path.join(LOGS_DIR, `evaluation_${stamp}.json`);
-  fs.writeFileSync(filePath, JSON.stringify(req.body || {}, null, 2), 'utf8');
-  res.json({ saved: true, file: path.basename(filePath) });
-});
-
 app.post('/api/sos', (req, res) => {
   const entry = {
     timestamp: new Date().toISOString(),
@@ -238,24 +231,69 @@ app.post('/api/sos', (req, res) => {
   res.json({ logged: true, entry });
 });
 
+function listenWithFallback(createFn, initialPort, maxAttempts = 10, onListening) {
+  let attempt = 0;
+
+  function tryPort(port) {
+    const server = createFn();
+    server.once('error', (err) => {
+      if (err.code === 'EADDRINUSE' && attempt < maxAttempts) {
+        attempt += 1;
+        console.warn(`Port ${port} is busy, trying port ${port + 1}...`);
+        tryPort(port + 1);
+        return;
+      }
+      console.error(`Failed to start server on port ${port}:`, err.message);
+      process.exit(1);
+    });
+    server.listen(port, '0.0.0.0', () => onListening(port));
+  }
+
+  tryPort(initialPort);
+}
+
 function startServer() {
   if (USE_HTTPS) {
     const selfsigned = require('selfsigned');
     const attrs = [{ name: 'commonName', value: 'SmartGuide-AI' }];
-    const pems = selfsigned.generate(attrs, { days: 30, keySize: 2048 });
-    https.createServer({ key: pems.private, cert: pems.cert }, app).listen(HTTPS_PORT, '0.0.0.0', () => {
-      console.log(`SmartGuide AI (HTTPS) running:`);
-      console.log(`  Local: https://localhost:${HTTPS_PORT}`);
-      for (const ip of getLanIps()) {
-        console.log(`  Phone (same Wi-Fi): https://${ip}:${HTTPS_PORT}`);
-      }
+    const altNames = [
+      { type: 2, value: 'localhost' },
+      { type: 7, ip: '127.0.0.1' },
+      ...getLanIps().map((ip) => ({ type: 7, ip }))
+    ];
+    const pems = selfsigned.generate(attrs, {
+      days: 30,
+      keySize: 2048,
+      algorithm: 'sha256',
+      extensions: [
+        { name: 'basicConstraints', cA: false },
+        { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+        { name: 'subjectAltName', altNames }
+      ]
     });
+    listenWithFallback(
+      () => https.createServer({ key: pems.private, cert: pems.cert }, app),
+      HTTPS_PORT,
+      10,
+      (boundPort) => {
+        console.log(`SmartGuide AI (HTTPS) running:`);
+        console.log(`  Local: https://localhost:${boundPort}`);
+        for (const ip of getLanIps()) {
+          console.log(`  Phone (same Wi-Fi): https://${ip}:${boundPort}`);
+        }
+      }
+    );
     return;
   }
 
-  http.createServer(app).listen(PORT, '0.0.0.0', () => {
-    console.log(`SmartGuide AI running at http://localhost:${PORT}`);
-  });
+  listenWithFallback(
+    () => http.createServer(app),
+    PORT,
+    10,
+    (boundPort) => {
+      console.log(`SmartGuide AI running at http://localhost:${boundPort}`);
+    }
+  );
 }
 
 startServer();
