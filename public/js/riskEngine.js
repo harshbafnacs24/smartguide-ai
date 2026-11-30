@@ -23,7 +23,8 @@ const REAL_HEIGHT_PRIORS_M = {
   suitcase: 0.65,
   backpack: 0.5,
   dog: 0.55,
-  cat: 0.3
+  cat: 0.3,
+  wall: 1.95
 };
 
 export class RiskEngine {
@@ -53,7 +54,10 @@ export class RiskEngine {
 
     // Clamp extreme wide objects (walls/tables) using area heuristic
     const areaRatio = heightRatio * widthRatio;
-    if (areaRatio > 0.45) {
+    if (label === 'wall') {
+      // Flat walls filling camera height are typically within 0.8m–1.6m
+      dist = Math.min(dist, areaRatio > 0.22 ? 0.9 : 1.35);
+    } else if (areaRatio > 0.45) {
       dist = Math.min(dist, 0.8);
     } else if (areaRatio > 0.25) {
       dist = Math.min(dist, 1.4);

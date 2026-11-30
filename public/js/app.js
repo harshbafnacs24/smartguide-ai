@@ -1,6 +1,7 @@
 import { RiskEngine } from './riskEngine.js';
 import { AudioVoiceManager, parseVoiceIntent } from './audioVoice.js';
 import { GlobalNavigationManager } from './navigation.js';
+import { WallDetector } from './wallDetector.js';
 
 const els = {
   handsFreeStartBtn: document.getElementById('handsFreeStartBtn'),
@@ -61,6 +62,7 @@ const els = {
 
 const ctx = els.canvas.getContext('2d');
 const riskEngine = new RiskEngine();
+const wallDetector = new WallDetector();
 
 const state = {
   model: null,
@@ -80,6 +82,8 @@ const state = {
   lastSpokenAction: 'CONTINUE',
   lastSpokenTargetId: null,
   lastSeverity: 'safe',
+  lastDirectionStatus: null,
+  lastDirectionSpokenAt: 0,
   safeSinceMs: 0,
   announcedSafeAfterHazard: true
 };
@@ -113,8 +117,48 @@ const navManager = new GlobalNavigationManager({
     els.gpsStatusText.textContent = txt;
   },
   onChoices: renderGeocodeChoices,
-  onRouteUpdate: handleRouteUpdate
+  onRouteUpdate: handleRouteUpdate,
+  onDirectionChange: handleDirectionUpdate
 });
+
+function getPathClearPhrase() {
+  if (state.sourceMode === 'idle') return '';
+  const d = riskEngine.latestDecision;
+  if (!d || d.severity === 'safe') return ' Path ahead is clear.';
+  return ` ${d.messageEn}`;
+}
+
+function handleDirectionUpdate(alignment) {
+  if (!alignment || !state.activeRouteInfo) return;
+  const info = state.activeRouteInfo;
+  const labelMap = {
+    ON_TRACK: 'ON TRACK — Moving in the right direction',
+    ADJUST_LEFT: 'BEAR SLIGHTLY LEFT',
+    ADJUST_RIGHT: 'BEAR SLIGHTLY RIGHT',
+    TURN_LEFT: 'TURN LEFT toward route',
+    TURN_RIGHT: 'TURN RIGHT toward route',
+    WRONG_WAY: 'WRONG DIRECTION — Turn around',
+    CARDINAL: `Head ${alignment.cardinal} (${alignment.targetBearing}°)`
+  };
+  els.nextTurnText.textContent = labelMap[alignment.status] || alignment.spokenPrompt;
+  const mins = Math.max(1, Math.round(alignment.distMeters / 72));
+  els.routeMetaText.textContent = `${info.destination.shortName} • ${alignment.distMeters}m (~${mins} min) • Target ${alignment.targetBearing}°`;
+
+  const now = performance.now();
+  const changed = alignment.status !== state.lastDirectionStatus;
+  if (
+    alignment.status !== 'CARDINAL' &&
+    (changed || now - state.lastDirectionSpokenAt > 7500) &&
+    (!riskEngine.latestDecision || riskEngine.latestDecision.severity !== 'danger')
+  ) {
+    state.lastDirectionStatus = alignment.status;
+    state.lastDirectionSpokenAt = now;
+    audioVoice.speak(`${alignment.spokenPrompt}${getPathClearPhrase()}`, {
+      priority: 'normal',
+      minIntervalMs: 4500
+    });
+  }
+}
 
 function renderGeocodeChoices(choices) {
   els.geocodeChoices.innerHTML = '';
@@ -140,27 +184,31 @@ function renderGeocodeChoices(choices) {
 function handleRouteUpdate(info) {
   state.activeRouteInfo = info;
   if (!info) {
+    state.lastDirectionStatus = null;
     els.nextTurnText.textContent = 'No active route';
-    els.routeMetaText.textContent = 'Say "Navigate" or "Take me to [place]", then ask "Next step" or "How far".';
+    els.routeMetaText.textContent = 'Say "Navigate" or "Take me to [place]", then ask "Am I going the right way?"';
     els.prevStepBtn.disabled = true;
     els.nextStepBtn.disabled = true;
     return;
   }
+
+  navManager.startCompass();
+  const alignment = navManager.getDirectionAlignment();
   const mins = Math.max(1, Math.round(info.route.durationSeconds / 60));
-  const approxTag = info.route.isApproximate ? ' (Approximate offline)' : '';
-  els.nextTurnText.textContent = info.step.instruction;
-  els.routeMetaText.textContent = `${info.destination.shortName} • ${info.route.distanceMeters}m (~${mins} min) • Step ${info.stepIndex + 1}/${info.totalSteps}${approxTag}`;
+  const approxTag = info.route.isApproximate ? ' (Approximate)' : '';
+
+  els.nextTurnText.textContent = alignment ? alignment.spokenPrompt : info.step.instruction;
+  els.routeMetaText.textContent = `${info.destination.shortName} • ${info.route.distanceMeters}m (~${mins} min)${approxTag}`;
   els.prevStepBtn.disabled = info.stepIndex <= 0;
   els.nextStepBtn.disabled = info.stepIndex >= info.totalSteps - 1;
 
-  let spoken;
-  if (info.stepIndex === 0) {
-    spoken = `${info.route.isApproximate ? 'Approximate route' : 'Starting route'} to ${info.destination.shortName}, ${info.route.distanceMeters} meters. ${info.step.instruction}.`;
-  } else if (info.stepIndex === info.totalSteps - 1) {
-    spoken = `Final step: ${info.step.instruction}.`;
-  } else {
-    spoken = `Step ${info.stepIndex + 1} of ${info.totalSteps}: ${info.step.instruction}.`;
-  }
+  // Blind-first direction + path clearance guidance instead of street-name clutter
+  const dirText = alignment ? alignment.spokenPrompt : info.step.instruction;
+  const spoken =
+    info.stepIndex === 0
+      ? `Route to ${info.destination.shortName}, ${info.route.distanceMeters} meters. ${dirText}${getPathClearPhrase()}`
+      : `${dirText}${getPathClearPhrase()}`;
+
   audioVoice.speak(spoken, { priority: 'high', minIntervalMs: 1000, force: true });
 }
 
@@ -292,6 +340,30 @@ async function handleVoiceCommand(transcript) {
       ? riskEngine.describeSceneCalm(isKannada)
       : 'Camera is off. Say start live cam first.';
     audioVoice.speak(msg, { priority: 'high', force: true });
+  } else if (intent.type === 'CHECK_DIRECTION') {
+    const alignment = navManager.getDirectionAlignment();
+    if (!alignment) {
+      state.pendingDialogue = { type: 'ASK_DESTINATION' };
+      audioVoice.speak(
+        `No destination set.${getPathClearPhrase()} Where would you like to go?`,
+        { priority: 'high', force: true }
+      );
+    } else if (alignment.isRightDirection === true) {
+      audioVoice.speak(
+        `Yes, you are moving in the right direction.${getPathClearPhrase()}`,
+        { priority: 'high', force: true }
+      );
+    } else if (alignment.isRightDirection === false) {
+      audioVoice.speak(
+        `No. ${alignment.spokenPrompt}${getPathClearPhrase()}`,
+        { priority: 'high', force: true }
+      );
+    } else {
+      audioVoice.speak(
+        `${alignment.spokenPrompt}${getPathClearPhrase()}`,
+        { priority: 'high', force: true }
+      );
+    }
   } else if (intent.type === 'START_NAV') {
     state.pendingDialogue = { type: 'ASK_DESTINATION' };
     audioVoice.speak(
@@ -335,10 +407,10 @@ async function handleVoiceCommand(transcript) {
       );
     }
   } else if (intent.type === 'WHERE_TO_GO') {
-    if (state.activeRouteInfo) {
-      const info = state.activeRouteInfo;
+    const alignment = navManager.getDirectionAlignment();
+    if (alignment) {
       audioVoice.speak(
-        `Heading to ${info.destination.shortName}. ${info.step.instruction}. Say next step when ready.`,
+        `${alignment.spokenPrompt}${getPathClearPhrase()}`,
         { priority: 'high', force: true }
       );
     } else {
@@ -419,7 +491,9 @@ function stopActiveSource() {
   els.video.removeAttribute('src');
   state.sourceMode = 'idle';
   state.lastDetections = [];
+  state.lastCocoPreds = [];
   riskEngine.reset();
+  wallDetector.reset();
   els.stopCamBtn.disabled = true;
   els.simToggleBtn.textContent = '🧪 Demo Sim';
   syncViewportVisibility();
@@ -511,10 +585,12 @@ function handleMediaUpload(file) {
 
 async function processSingleImage() {
   ctx.drawImage(els.uploadedImg, 0, 0, els.canvas.width, els.canvas.height);
+  let cocoPreds = [];
   if (state.model) {
-    const preds = await state.model.detect(els.canvas, 12, state.confThreshold);
-    state.lastDetections = preds;
+    cocoPreds = await state.model.detect(els.canvas, 12, state.confThreshold);
   }
+  const walls = wallDetector.detectSingleImage(els.canvas, els.canvas.width, els.canvas.height, cocoPreds);
+  state.lastDetections = [...cocoPreds, ...walls];
   const decision = riskEngine.update(state.lastDetections, els.canvas.width, els.canvas.height);
   drawOverlay(decision);
   applyDecisionOutput(decision, true);
@@ -574,9 +650,15 @@ async function loopFrame() {
     if (state.previewVisible) {
       ctx.drawImage(els.video, 0, 0, els.canvas.width, els.canvas.height);
     }
-    if (state.model && now - state.lastInferAt > 140) {
+    if (now - state.lastInferAt > 140) {
       state.lastInferAt = now;
-      state.lastDetections = await state.model.detect(els.video, 10, state.confThreshold);
+      let cocoPreds = state.lastCocoPreds || [];
+      if (state.model) {
+        cocoPreds = await state.model.detect(els.video, 10, state.confThreshold);
+        state.lastCocoPreds = cocoPreds;
+      }
+      const walls = wallDetector.detect(els.video, els.canvas.width, els.canvas.height, cocoPreds);
+      state.lastDetections = [...cocoPreds, ...walls];
     }
   }
 
@@ -742,6 +824,7 @@ async function toggleHandsFreeMode() {
   if (!navManager.origin) {
     navManager.requestLiveGps();
   }
+  navManager.startCompass();
 
   audioVoice.setHandsFree(true);
   const welcome =

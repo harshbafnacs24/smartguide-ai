@@ -336,6 +336,9 @@ export function parseVoiceIntent(rawText) {
   if (/\b(what is ahead|what's ahead|whats ahead|scan|check path|around me|what do you see)\b/.test(lower)) {
     return { type: 'SCAN' };
   }
+  if (/\b(am i (going|moving|walking|heading) (the )?right way|right direction|right way|check direction|which direction|am i on track)\b/.test(lower)) {
+    return { type: 'CHECK_DIRECTION' };
+  }
   if (/^(?:start\s+navigation|navigate|navigation|guide me|take me somewhere|help me navigate)$/.test(lower)) {
     return { type: 'START_NAV' };
   }

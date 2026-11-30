@@ -11,16 +11,40 @@ export function haversineMeters(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+export function bearingDegrees(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const toDeg = (rad) => (rad * 180) / Math.PI;
+  const y = Math.sin(toRad(lon2 - lon1)) * Math.cos(toRad(lat2));
+  const x =
+    Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
+    Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(toRad(lon2 - lon1));
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+export function compassName(deg) {
+  const dirs = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
+  return dirs[Math.round(deg / 45) % 8];
+}
+
+export function signedAngleDiff(targetDeg, userDeg) {
+  return ((targetDeg - userDeg + 540) % 360) - 180;
+}
+
 export class GlobalNavigationManager {
-  constructor({ canvas, onStatus, onRouteUpdate, onChoices, onLog }) {
+  constructor({ canvas, onStatus, onRouteUpdate, onDirectionChange, onChoices, onLog }) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onStatus = onStatus;
     this.onRouteUpdate = onRouteUpdate;
+    this.onDirectionChange = onDirectionChange || (() => {});
     this.onChoices = onChoices;
     this.onLog = onLog || (() => {});
 
     this.origin = null; // { lat, lon, label }
+    this.prevGpsFix = null;
+    this.userHeadingDeg = null;
+    this.headingSource = null;
+    this.compassStarted = false;
     this.destination = null;
     this.route = null;
     this.currentStepIndex = 0;
@@ -28,6 +52,39 @@ export class GlobalNavigationManager {
     this.tileCache = new Map();
 
     this.drawMiniMap();
+  }
+
+  async startCompass() {
+    if (this.compassStarted || typeof window === 'undefined') return;
+    this.compassStarted = true;
+
+    const handler = (e) => {
+      let heading = null;
+      if (typeof e.webkitCompassHeading === 'number') {
+        heading = e.webkitCompassHeading;
+      } else if (e.absolute && typeof e.alpha === 'number') {
+        heading = (360 - e.alpha) % 360;
+      } else if (typeof e.alpha === 'number' && this.headingSource !== 'gps') {
+        heading = (360 - e.alpha) % 360;
+      }
+      if (heading !== null && Number.isFinite(heading)) {
+        this.userHeadingDeg = Math.round((heading + 360) % 360);
+        this.headingSource = 'compass';
+        this.onDirectionChange(this.getDirectionAlignment());
+        this.drawMiniMap();
+      }
+    };
+
+    try {
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        const perm = await DeviceOrientationEvent.requestPermission();
+        if (perm !== 'granted') return;
+      }
+      window.addEventListener('deviceorientationabsolute', handler, true);
+      window.addEventListener('deviceorientation', handler, true);
+    } catch (_e) {
+      // Compass optional on desktop
+    }
   }
 
   useDemoLocation(lat = 12.9716, lon = 77.5946, label = 'Bengaluru Demo Origin') {
@@ -42,20 +99,104 @@ export class GlobalNavigationManager {
     if (!('geolocation' in navigator) || this.watchId !== null) return;
     this.watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        this.origin = {
+        const nextFix = {
           lat: pos.coords.latitude,
           lon: pos.coords.longitude,
           label: 'Live GPS'
         };
+        if (typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)) {
+          this.userHeadingDeg = Math.round(pos.coords.heading);
+          this.headingSource = 'gps';
+        } else if (this.prevGpsFix) {
+          const moved = haversineMeters(this.prevGpsFix.lat, this.prevGpsFix.lon, nextFix.lat, nextFix.lon);
+          if (moved >= 2.5) {
+            this.userHeadingDeg = Math.round(bearingDegrees(this.prevGpsFix.lat, this.prevGpsFix.lon, nextFix.lat, nextFix.lon));
+            this.headingSource = 'gps';
+            this.prevGpsFix = nextFix;
+          }
+        } else {
+          this.prevGpsFix = nextFix;
+        }
+        this.origin = nextFix;
         this.onStatus(
           `GPS Fix: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${Math.round(pos.coords.accuracy)}m)`
         );
         this.checkAutoAdvanceTurn();
+        this.onDirectionChange(this.getDirectionAlignment());
         this.drawMiniMap();
       },
       () => {},
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
     );
+  }
+
+  getTargetPoint() {
+    if (!this.route) return this.destination;
+    const nextStep = this.route.steps[this.currentStepIndex + 1];
+    if (nextStep && nextStep.location) return nextStep.location;
+    return this.destination;
+  }
+
+  getDirectionAlignment() {
+    if (!this.origin || !this.destination) return null;
+    const target = this.getTargetPoint() || this.destination;
+    const targetBearing = Math.round(bearingDegrees(this.origin.lat, this.origin.lon, target.lat, target.lon));
+    const cardinal = compassName(targetBearing);
+    const remaining = this.getRemainingSummary();
+    const distMeters = remaining ? remaining.remainingMeters : Math.round(haversineMeters(this.origin.lat, this.origin.lon, this.destination.lat, this.destination.lon));
+
+    if (this.userHeadingDeg === null) {
+      return {
+        status: 'CARDINAL',
+        isRightDirection: null,
+        targetBearing,
+        userHeadingDeg: null,
+        deltaDeg: null,
+        distMeters,
+        cardinal,
+        spokenPrompt: `Head ${cardinal} toward ${this.destination.shortName}, ${distMeters} meters.`
+      };
+    }
+
+    const diff = signedAngleDiff(targetBearing, this.userHeadingDeg);
+    const absDiff = Math.abs(diff);
+
+    if (absDiff <= 25) {
+      return {
+        status: 'ON_TRACK',
+        isRightDirection: true,
+        targetBearing,
+        userHeadingDeg: this.userHeadingDeg,
+        deltaDeg: diff,
+        distMeters,
+        cardinal,
+        spokenPrompt: `You are moving in the right direction, ${distMeters} meters left.`
+      };
+    }
+    if (absDiff > 135) {
+      return {
+        status: 'WRONG_WAY',
+        isRightDirection: false,
+        targetBearing,
+        userHeadingDeg: this.userHeadingDeg,
+        deltaDeg: diff,
+        distMeters,
+        cardinal,
+        spokenPrompt: `Wrong direction. Turn around to face ${this.destination.shortName}.`
+      };
+    }
+    const dirWord = diff > 0 ? 'right' : 'left';
+    const strength = absDiff <= 70 ? 'slightly ' : '';
+    return {
+      status: diff > 0 ? 'ADJUST_RIGHT' : 'ADJUST_LEFT',
+      isRightDirection: false,
+      targetBearing,
+      userHeadingDeg: this.userHeadingDeg,
+      deltaDeg: diff,
+      distMeters,
+      cardinal,
+      spokenPrompt: `Turn ${strength}${dirWord} to stay in the right direction.`
+    };
   }
 
   checkAutoAdvanceTurn() {
@@ -374,8 +515,17 @@ export class GlobalNavigationManager {
       ctx.stroke();
     }
 
-    // Draw user origin pin
+    // Draw user origin pin & live heading arrow
     const userPt = project(this.origin.lat, this.origin.lon);
+    if (this.userHeadingDeg !== null) {
+      const rad = ((this.userHeadingDeg - 90) * Math.PI) / 180;
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(userPt.px, userPt.py);
+      ctx.lineTo(userPt.px + Math.cos(rad) * 24, userPt.py + Math.sin(rad) * 24);
+      ctx.stroke();
+    }
     ctx.fillStyle = '#22c55e';
     ctx.beginPath();
     ctx.arc(userPt.px, userPt.py, 8, 0, Math.PI * 2);
