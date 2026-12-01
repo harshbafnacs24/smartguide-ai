@@ -206,6 +206,92 @@ body {
   gap: 16px;
 }
 
+.safety-notice {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid var(--caution);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.setup-grid,
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.setup-block {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-block h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.setup-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.88rem;
+}
+
+.status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.status-chip {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.status-chip strong {
+  color: var(--text);
+}
+
+[hidden],
+.setup-card[hidden],
+.settings-card[hidden] {
+  display: none !important;
+}
+
+.more-options {
+  margin-top: 8px;
+}
+
+.more-options summary {
+  cursor: pointer;
+  font-size: 0.92rem;
+  color: var(--muted, #9fb0c7);
+  padding: 6px 2px;
+  user-select: none;
+}
+
+.more-options[open] summary {
+  margin-bottom: 8px;
+}
+
 .handsfree-hero {
   width: 100%;
   display: flex;

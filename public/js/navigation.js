@@ -30,28 +30,48 @@ export function signedAngleDiff(targetDeg, userDeg) {
   return ((targetDeg - userDeg + 540) % 360) - 180;
 }
 
+export function clockFaceHour(deltaDeg) {
+  const hour = ((Math.round(deltaDeg / 30) + 12) % 12);
+  return hour === 0 ? 12 : hour;
+}
+
 export class GlobalNavigationManager {
-  constructor({ canvas, onStatus, onRouteUpdate, onDirectionChange, onChoices, onLog }) {
+  constructor({ canvas, onStatus, onRouteUpdate, onDirectionChange, onApproachingTurn, onChoices, onLog }) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onStatus = onStatus;
     this.onRouteUpdate = onRouteUpdate;
     this.onDirectionChange = onDirectionChange || (() => {});
+    this.onApproachingTurn = onApproachingTurn || (() => {});
     this.onChoices = onChoices;
     this.onLog = onLog || (() => {});
 
-    this.origin = null; // { lat, lon, label }
+    this.origin = null; // { lat, lon, label, accuracyMeters, isWeak }
     this.prevGpsFix = null;
     this.userHeadingDeg = null;
+    this._sinEma = null;
+    this._cosEma = null;
     this.headingSource = null;
     this.compassStarted = false;
     this.destination = null;
     this.route = null;
     this.currentStepIndex = 0;
+    this._announcedApproachingStep = -1;
     this.watchId = null;
     this.tileCache = new Map();
 
     this.drawMiniMap();
+  }
+
+  smoothHeading(rawDeg) {
+    const alpha = 0.15;
+    const rad = (rawDeg * Math.PI) / 180;
+    const s = Math.sin(rad);
+    const c = Math.cos(rad);
+    this._sinEma = this._sinEma === null ? s : this._sinEma * (1 - alpha) + s * alpha;
+    this._cosEma = this._cosEma === null ? c : this._cosEma * (1 - alpha) + c * alpha;
+    this.userHeadingDeg = Math.round(((Math.atan2(this._sinEma, this._cosEma) * 180) / Math.PI + 360) % 360);
+    return this.userHeadingDeg;
   }
 
   async startCompass() {
@@ -68,7 +88,7 @@ export class GlobalNavigationManager {
         heading = (360 - e.alpha) % 360;
       }
       if (heading !== null && Number.isFinite(heading)) {
-        this.userHeadingDeg = Math.round((heading + 360) % 360);
+        this.smoothHeading((heading + 360) % 360);
         this.headingSource = 'compass';
         this.onDirectionChange(this.getDirectionAlignment());
         this.drawMiniMap();
@@ -87,8 +107,8 @@ export class GlobalNavigationManager {
     }
   }
 
-  useDemoLocation(lat = 12.9716, lon = 77.5946, label = 'Bengaluru Demo Origin') {
-    this.origin = { lat, lon, label };
+  useDemoLocation(lat = 12.9716, lon = 77.5946, label = 'Demo Location (Indoor Sample)') {
+    this.origin = { lat, lon, label, accuracyMeters: null, isWeak: true, isDemo: true };
     this.onStatus(`Demo GPS: ${lat.toFixed(4)}, ${lon.toFixed(4)} (${label})`);
     this.onLog(`GPS set to demo origin: ${label}`);
     this.drawMiniMap();
@@ -99,18 +119,23 @@ export class GlobalNavigationManager {
     if (!('geolocation' in navigator) || this.watchId !== null) return;
     this.watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        const acc = Math.round(pos.coords.accuracy || 999);
+        const isWeak = acc > 45;
         const nextFix = {
           lat: pos.coords.latitude,
           lon: pos.coords.longitude,
-          label: 'Live GPS'
+          label: isWeak ? 'Weak GPS' : 'Live GPS',
+          accuracyMeters: acc,
+          isWeak,
+          isDemo: false
         };
         if (typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)) {
-          this.userHeadingDeg = Math.round(pos.coords.heading);
+          this.smoothHeading(pos.coords.heading);
           this.headingSource = 'gps';
         } else if (this.prevGpsFix) {
           const moved = haversineMeters(this.prevGpsFix.lat, this.prevGpsFix.lon, nextFix.lat, nextFix.lon);
-          if (moved >= 2.5) {
-            this.userHeadingDeg = Math.round(bearingDegrees(this.prevGpsFix.lat, this.prevGpsFix.lon, nextFix.lat, nextFix.lon));
+          if (moved >= 3.0 && !isWeak) {
+            this.smoothHeading(bearingDegrees(this.prevGpsFix.lat, this.prevGpsFix.lon, nextFix.lat, nextFix.lon));
             this.headingSource = 'gps';
             this.prevGpsFix = nextFix;
           }
@@ -119,7 +144,7 @@ export class GlobalNavigationManager {
         }
         this.origin = nextFix;
         this.onStatus(
-          `GPS Fix: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${Math.round(pos.coords.accuracy)}m)`
+          `${isWeak ? 'Weak GPS' : 'GPS Fix'}: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${acc}m)`
         );
         this.checkAutoAdvanceTurn();
         this.onDirectionChange(this.getDirectionAlignment());
@@ -160,6 +185,7 @@ export class GlobalNavigationManager {
 
     const diff = signedAngleDiff(targetBearing, this.userHeadingDeg);
     const absDiff = Math.abs(diff);
+    const hour = clockFaceHour(diff);
 
     if (absDiff <= 25) {
       return {
@@ -170,7 +196,7 @@ export class GlobalNavigationManager {
         deltaDeg: diff,
         distMeters,
         cardinal,
-        spokenPrompt: `You are moving in the right direction, ${distMeters} meters left.`
+        spokenPrompt: `Keep going straight. ${distMeters} meters to ${this.destination.shortName}.`
       };
     }
     if (absDiff > 135) {
@@ -182,59 +208,90 @@ export class GlobalNavigationManager {
         deltaDeg: diff,
         distMeters,
         cardinal,
-        spokenPrompt: `Wrong direction. Turn around to face ${this.destination.shortName}.`
+        spokenPrompt: 'You are facing the wrong way. Turn around slowly.'
       };
     }
     const dirWord = diff > 0 ? 'right' : 'left';
-    const strength = absDiff <= 70 ? 'slightly ' : '';
+    if (absDiff <= 60) {
+      return {
+        status: diff > 0 ? 'BEAR_RIGHT' : 'BEAR_LEFT',
+        isRightDirection: false,
+        targetBearing,
+        userHeadingDeg: this.userHeadingDeg,
+        deltaDeg: diff,
+        distMeters,
+        cardinal,
+        spokenPrompt: `Bear ${dirWord}, toward ${hour} o'clock.`
+      };
+    }
     return {
-      status: diff > 0 ? 'ADJUST_RIGHT' : 'ADJUST_LEFT',
+      status: diff > 0 ? 'TURN_RIGHT' : 'TURN_LEFT',
       isRightDirection: false,
       targetBearing,
       userHeadingDeg: this.userHeadingDeg,
       deltaDeg: diff,
       distMeters,
       cardinal,
-      spokenPrompt: `Turn ${strength}${dirWord} to stay in the right direction.`
+      spokenPrompt: `Turn ${dirWord}, toward ${hour} o'clock.`
     };
   }
 
   checkAutoAdvanceTurn() {
     if (!this.route || !this.origin) return;
-    const step = this.getCurrentInstruction();
-    if (!step || !step.location) return;
-    const dist = haversineMeters(this.origin.lat, this.origin.lon, step.location.lat, step.location.lon);
-    if (dist <= 22 && this.currentStepIndex < this.route.steps.length - 1) {
+    const nextIdx = this.currentStepIndex + 1;
+    const nextManeuver = this.route.steps[nextIdx];
+    if (!nextManeuver || !nextManeuver.location) return;
+
+    const dist = haversineMeters(
+      this.origin.lat,
+      this.origin.lon,
+      nextManeuver.location.lat,
+      nextManeuver.location.lon
+    );
+
+    if (dist <= 12) {
       this.nextStep();
+    } else if (dist <= 40 && this._announcedApproachingStep !== nextIdx) {
+      this._announcedApproachingStep = nextIdx;
+      this.onApproachingTurn({
+        distanceMeters: Math.round(dist),
+        instruction: nextManeuver.instruction,
+        spokenPrompt: `In ${Math.round(dist)} meters, ${nextManeuver.instruction.charAt(0).toLowerCase()}${nextManeuver.instruction.slice(1)}.`
+      });
     }
   }
 
   requestLiveGps() {
     if (!('geolocation' in navigator)) {
-      this.onStatus('Geolocation not supported; using Demo GPS');
-      return Promise.resolve(this.useDemoLocation());
+      this.onStatus('Location API unsupported in this browser.');
+      return Promise.resolve({ ok: false, unsupported: true, error: 'Geolocation unsupported' });
     }
 
     this.onStatus('GPS: Acquiring location...');
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
+          const acc = Math.round(pos.coords.accuracy || 999);
+          const isWeak = acc > 45;
           this.origin = {
             lat: pos.coords.latitude,
             lon: pos.coords.longitude,
-            label: 'Live GPS'
+            label: isWeak ? 'Weak GPS' : 'Live GPS',
+            accuracyMeters: acc,
+            isWeak,
+            isDemo: false
           };
           this.onStatus(
-            `GPS Fix: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${Math.round(pos.coords.accuracy)}m)`
+            `${isWeak ? 'Weak GPS' : 'GPS Fix'}: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${acc}m)`
           );
-          this.onLog(`GPS acquired: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)}`);
           this.startWatchingGps();
           this.drawMiniMap();
-          resolve(this.origin);
+          resolve({ ok: true, origin: this.origin, isWeak });
         },
         (err) => {
-          this.onLog(`GPS unavailable (${err.message}); falling back to Demo GPS.`);
-          resolve(this.useDemoLocation());
+          const denied = err.code === 1;
+          this.onStatus(denied ? 'GPS permission denied.' : `GPS unavailable (${err.message}).`);
+          resolve({ ok: false, permissionDenied: denied, error: err.message });
         },
         { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
       );
@@ -243,13 +300,15 @@ export class GlobalNavigationManager {
 
   async searchCandidates(query) {
     const clean = String(query || '').trim();
-    if (!clean) return [];
+    if (!clean) return { ok: false, offline: false, results: [] };
 
     if (!this.origin) {
-      await this.requestLiveGps();
+      const gpsRes = await this.requestLiveGps();
+      if (!gpsRes.ok && !this.origin) {
+        return { ok: false, needsGps: true, permissionDenied: gpsRes.permissionDenied, results: [] };
+      }
     }
 
-    this.onLog(`Searching destination: "${clean}"...`);
     const params = new URLSearchParams({
       q: clean,
       lat: String(this.origin.lat),
@@ -259,38 +318,28 @@ export class GlobalNavigationManager {
     try {
       const res = await fetch(`/api/geocode?${params.toString()}`);
       const data = await res.json();
-      if (!res.ok || !data.results || data.results.length === 0) {
-        return [
-          {
-            shortName: clean,
-            name: `${clean} (Approximate offline target)`,
-            lat: this.origin.lat + 0.0022,
-            lon: this.origin.lon + 0.0018
-          }
-        ];
+      if (!res.ok) {
+        return { ok: false, offline: true, error: data.error || 'Geocoding unavailable', results: [] };
       }
-      return data.results.slice(0, 3);
+      return { ok: true, offline: false, results: (data.results || []).slice(0, 3) };
     } catch (_err) {
-      return [
-        {
-          shortName: clean,
-          name: `${clean} (Offline target)`,
-          lat: this.origin.lat + 0.0022,
-          lon: this.origin.lon + 0.0018
-        }
-      ];
+      return { ok: false, offline: true, error: 'Internet connection required for destination search', results: [] };
     }
   }
 
   async searchAndRoute(query) {
-    const candidates = await this.searchCandidates(query);
-    if (!candidates.length) return null;
-    if (candidates.length > 1) {
-      this.onChoices(candidates);
+    const res = await this.searchCandidates(query);
+    if (!res.ok || !res.results.length) {
+      this.onChoices([]);
+      return { ok: false, ...res };
+    }
+    if (res.results.length > 1) {
+      this.onChoices(res.results);
     } else {
       this.onChoices([]);
     }
-    return await this.routeTo(candidates[0]);
+    const route = await this.routeTo(res.results[0]);
+    return { ok: true, route };
   }
 
   getRemainingSummary() {
@@ -323,6 +372,7 @@ export class GlobalNavigationManager {
     const route = await res.json();
     this.route = route;
     this.currentStepIndex = 0;
+    this._announcedApproachingStep = -1;
 
     this.onLog(
       `Route ready (${route.provider}): ${route.distanceMeters}m, ~${Math.max(1, Math.round(route.durationSeconds / 60))} min`
@@ -336,6 +386,7 @@ export class GlobalNavigationManager {
     this.destination = null;
     this.route = null;
     this.currentStepIndex = 0;
+    this._announcedApproachingStep = -1;
     this.onChoices([]);
     this.drawMiniMap();
     this.onRouteUpdate(null);

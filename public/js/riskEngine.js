@@ -1,5 +1,4 @@
-// Layer 2 — Distance Estimation, Tracking, Corridor Scoring & Navigation Decision Engine
-// Modeled after SmartGuide-AI's RiskManager, SafeCorridorPlanner, and NavigationDecisionEngine.
+// Layer 2 — Walkable-Space RiskEngine, Multi-Frame Tracking, Hysteresis & Consistent Spoken Phrasing
 
 const REAL_HEIGHT_PRIORS_M = {
   person: 1.65,
@@ -24,8 +23,41 @@ const REAL_HEIGHT_PRIORS_M = {
   backpack: 0.5,
   dog: 0.55,
   cat: 0.3,
+  'fire hydrant': 0.75,
+  'parking meter': 1.1,
+  pole: 2.2,
+  tree: 2.8,
+  pothole: 0.25,
+  puddle: 0.2,
   wall: 1.95
 };
+
+const FRIENDLY_NAMES = {
+  'dining table': 'table',
+  'potted plant': 'plant',
+  tv: 'screen',
+  couch: 'sofa',
+  motorcycle: 'motorbike'
+};
+
+const VEHICLE_CLASSES = new Set(['car', 'bus', 'truck', 'motorcycle', 'bicycle']);
+
+function capitalize(str) {
+  if (!str) return '';
+  return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
+export function friendlyObjectName(label) {
+  const clean = FRIENDLY_NAMES[label] || label || 'obstacle';
+  return capitalize(clean);
+}
+
+export function formatSpokenDistance(meters) {
+  if (!Number.isFinite(meters)) return 'ahead';
+  if (meters < 0.95) return 'less than 1 meter';
+  const rounded = Math.round(meters);
+  return rounded === 1 ? '1 meter' : `${rounded} meters`;
+}
 
 export class RiskEngine {
   constructor() {
@@ -34,36 +66,56 @@ export class RiskEngine {
     this.announcedTrackIds = new Set();
     this.lastScanAdvanceMs = 0;
     this.latestDecision = null;
+    this.latestSceneContext = null;
+
+    // Hysteresis state
+    this._stableDecision = null;
+    this._pendingKey = null;
+    this._pendingSinceMs = 0;
   }
 
   reset() {
     this.tracks = [];
     this.announcedTrackIds.clear();
     this.latestDecision = null;
+    this.latestSceneContext = null;
+    this._stableDecision = null;
+    this._pendingKey = null;
+    this._pendingSinceMs = 0;
   }
 
-  estimateDistanceMeters(bbox, frameWidth, frameHeight, label) {
-    const [, , w, h] = bbox;
+  estimateDistance(det, frameWidth, frameHeight) {
+    if (typeof det.distanceHint === 'number' && Number.isFinite(det.distanceHint)) {
+      return {
+        distanceMeters: Number(Math.max(0.4, Math.min(12.0, det.distanceHint)).toFixed(2)),
+        distanceUncertain: det.score < 0.45
+      };
+    }
+
+    const [, , w, h] = det.bbox;
     const heightRatio = Math.max(0.05, h / Math.max(1, frameHeight));
     const widthRatio = Math.max(0.03, w / Math.max(1, frameWidth));
-    const priorHeight = REAL_HEIGHT_PRIORS_M[label] || 1.0;
+    const priorHeight = REAL_HEIGHT_PRIORS_M[det.class] || 1.0;
 
-    // Approximate pinhole projection for typical ~55° vertical FOV mobile/laptop camera
     const focalScale = 1.05;
     let dist = (priorHeight * focalScale) / heightRatio;
+    let distanceUncertain = det.score < 0.52;
 
-    // Clamp extreme wide objects (walls/tables) using area heuristic
     const areaRatio = heightRatio * widthRatio;
-    if (label === 'wall') {
-      // Flat walls filling camera height are typically within 0.8m–1.6m
-      dist = Math.min(dist, areaRatio > 0.22 ? 0.9 : 1.35);
-    } else if (areaRatio > 0.45) {
-      dist = Math.min(dist, 0.8);
+    if (areaRatio > 0.45) {
+      dist = Math.min(dist, 0.85);
     } else if (areaRatio > 0.25) {
       dist = Math.min(dist, 1.4);
     }
 
-    return Number(Math.max(0.4, Math.min(12.0, dist)).toFixed(2));
+    if (dist > 6.5) {
+      distanceUncertain = true;
+    }
+
+    return {
+      distanceMeters: Number(Math.max(0.4, Math.min(12.0, dist)).toFixed(2)),
+      distanceUncertain
+    };
   }
 
   getCorridorZone(bbox, frameWidth) {
@@ -74,7 +126,14 @@ export class RiskEngine {
     return 'Center';
   }
 
-  update(rawDetections, frameWidth, frameHeight, nowMs = performance.now()) {
+  isInLowerWalkingPath(bbox, frameHeight) {
+    const [, y, , h] = bbox;
+    const bottomNorm = (y + h) / Math.max(1, frameHeight);
+    return bottomNorm >= 0.48;
+  }
+
+  update(rawDetections, frameWidth, frameHeight, nowMs = performance.now(), sceneContext = null, options = {}) {
+    this.latestSceneContext = sceneContext;
     const matchedTracks = [];
     const usedPrev = new Set();
 
@@ -82,11 +141,12 @@ export class RiskEngine {
       const [x, y, w, h] = det.bbox;
       const cx = x + w / 2;
       const cy = y + h / 2;
-      const dist = this.estimateDistanceMeters(det.bbox, frameWidth, frameHeight, det.class);
+      const { distanceMeters: rawDist, distanceUncertain } = this.estimateDistance(det, frameWidth, frameHeight);
       const zone = this.getCorridorZone(det.bbox, frameWidth);
+      const inLowerPath = this.isInLowerWalkingPath(det.bbox, frameHeight);
 
       let bestPrev = null;
-      let bestDistPx = 110;
+      let bestDistPx = 115;
       for (const prev of this.tracks) {
         if (usedPrev.has(prev.id) || prev.label !== det.class) continue;
         const dPx = Math.hypot(cx - prev.cx, cy - prev.cy);
@@ -97,35 +157,51 @@ export class RiskEngine {
       }
 
       let id = this.nextTrackId;
+      let framesSeen = 1;
       let closingSpeed = 0;
-      let smoothedDist = dist;
+      let smoothedDist = rawDist;
 
       if (bestPrev) {
         usedPrev.add(bestPrev.id);
         id = bestPrev.id;
+        framesSeen = bestPrev.framesSeen + 1;
         const dtSec = Math.max(0.05, (nowMs - bestPrev.lastSeenMs) / 1000);
-        smoothedDist = Number((bestPrev.distanceMeters * 0.55 + dist * 0.45).toFixed(2));
+        smoothedDist = Number((bestPrev.distanceMeters * 0.68 + rawDist * 0.32).toFixed(2));
         const rawClosing = (bestPrev.distanceMeters - smoothedDist) / dtSec;
-        closingSpeed = Number((bestPrev.closingSpeed * 0.6 + rawClosing * 0.4).toFixed(2));
+        closingSpeed = Number((bestPrev.closingSpeed * 0.65 + rawClosing * 0.35).toFixed(2));
       } else {
         this.nextTrackId += 1;
       }
 
-      const ttcSeconds =
-        closingSpeed > 0.15 ? Number(Math.min(99, smoothedDist / closingSpeed).toFixed(1)) : 99.0;
+      const approaching = framesSeen >= 2 && closingSpeed > 0.25;
+      const ttcSeconds = approaching
+        ? Number(Math.min(99, smoothedDist / closingSpeed).toFixed(1))
+        : 99.0;
 
-      const { riskLevel, riskScore } = this.scoreRisk(smoothedDist, ttcSeconds, zone, det.score);
+      const { riskLevel, riskScore } = this.scoreRisk(
+        smoothedDist,
+        ttcSeconds,
+        zone,
+        det.score,
+        inLowerPath,
+        det.class
+      );
 
       matchedTracks.push({
         id,
         label: det.class,
+        friendlyLabel: friendlyObjectName(det.class),
         confidence: det.score,
         bbox: det.bbox,
         cx,
         cy,
         zone,
+        inLowerPath,
+        framesSeen,
         distanceMeters: smoothedDist,
+        distanceUncertain: distanceUncertain || (typeof det.distanceHint !== 'number' && framesSeen < 2),
         closingSpeed,
+        approaching,
         ttcSeconds,
         riskLevel,
         riskScore,
@@ -133,205 +209,416 @@ export class RiskEngine {
       });
     }
 
-    // Sort highest risk first
     matchedTracks.sort((a, b) => b.riskScore - a.riskScore || a.distanceMeters - b.distanceMeters);
     this.tracks = matchedTracks;
 
-    // Clean stale announced IDs
     const activeIds = new Set(matchedTracks.map((t) => t.id));
     for (const id of Array.from(this.announcedTrackIds)) {
       if (!activeIds.has(id)) this.announcedTrackIds.delete(id);
     }
 
-    return this.evaluateDecision(matchedTracks, nowMs);
+    const rawDecision = this.evaluateDecision(matchedTracks, nowMs, sceneContext);
+    const stabilized = options.skipHysteresis ? rawDecision : this.stabilize(rawDecision, nowMs);
+    this.latestDecision = stabilized;
+    return stabilized;
   }
 
-  scoreRisk(distanceMeters, ttcSeconds, zone, confidence) {
-    const distRisk = Math.max(0, Math.min(1, (3.8 - distanceMeters) / 3.0));
-    const ttcRisk = ttcSeconds < 5 ? Math.max(0, Math.min(1, (5 - ttcSeconds) / 3.8)) : 0;
-    const zoneWeight = zone === 'Center' ? 1.0 : 0.72;
-    const riskScore = Number(Math.min(1, (0.65 * distRisk + 0.35 * ttcRisk) * zoneWeight * (0.7 + 0.3 * confidence)).toFixed(2));
-
-    let riskLevel = 'SAFE';
-    if (distanceMeters <= 1.2 || (ttcSeconds <= 1.8 && zone === 'Center') || riskScore >= 0.72) {
-      riskLevel = 'DANGER';
-    } else if (distanceMeters <= 2.6 || ttcSeconds <= 3.5 || riskScore >= 0.38) {
-      riskLevel = 'CAUTION';
+  scoreRisk(distanceMeters, ttcSeconds, zone, confidence, inLowerPath, label) {
+    // Side walls never cause CAUTION or DANGER; they only lower corridor scores
+    if (label === 'wall' && zone !== 'Center') {
+      return { riskLevel: 'SAFE', riskScore: 0.15 };
     }
+
+    // Center zone DANGER: <= 1.2 m or TTC <= 1.8 s
+    if (zone === 'Center') {
+      if (distanceMeters <= 1.2 || ttcSeconds <= 1.8) {
+        return { riskLevel: 'DANGER', riskScore: 0.95 };
+      }
+      const cautionCutoff = VEHICLE_CLASSES.has(label) ? 3.5 : 2.8;
+      if (distanceMeters <= cautionCutoff || ttcSeconds <= 3.5) {
+        const base = Math.max(0.42, Math.min(0.75, (cautionCutoff + 0.4 - distanceMeters) / 2.2));
+        const adjusted = label === 'wall' ? base * 0.85 : base;
+        return { riskLevel: 'CAUTION', riskScore: Number(adjusted.toFixed(2)) };
+      }
+      return { riskLevel: 'SAFE', riskScore: 0.1 };
+    }
+
+    // Side objects: DANGER only if <= 0.6 m and not a wall
+    if (distanceMeters <= 0.6 && label !== 'wall') {
+      return { riskLevel: 'DANGER', riskScore: 0.85 };
+    }
+
+    const distRisk = Math.max(0, Math.min(1, (3.4 - distanceMeters) / 2.8));
+    const ttcRisk = ttcSeconds < 4.0 ? Math.max(0, Math.min(1, (4.0 - ttcSeconds) / 3.0)) : 0;
+    const pathWeight = inLowerPath ? 0.8 : 0.6;
+    const riskScore = Number(Math.min(0.7, (0.65 * distRisk + 0.35 * ttcRisk) * pathWeight * (0.7 + 0.3 * confidence)).toFixed(2));
+
+    const sideCautionDist = VEHICLE_CLASSES.has(label) ? 3.2 : 2.5;
+    const riskLevel = distanceMeters <= sideCautionDist || riskScore >= 0.4 ? 'CAUTION' : 'SAFE';
     return { riskLevel, riskScore };
   }
 
-  formatCleanMeters(meters) {
-    if (meters < 1.5) return `${meters.toFixed(1)} meters`;
-    return `${Math.round(meters)} meters`;
+  stabilize(rawDecision, nowMs) {
+    if (!this._stableDecision) {
+      this._stableDecision = rawDecision;
+      this._pendingKey = null;
+      this._pendingSinceMs = nowMs;
+      return rawDecision;
+    }
+
+    const rank = { safe: 0, caution: 1, danger: 2 };
+    const prevRank = rank[this._stableDecision.severity] ?? 0;
+    const nextRank = rank[rawDecision.severity] ?? 0;
+
+    const rawKey = `${rawDecision.action}|${rawDecision.severity}`;
+    const stableKey = `${this._stableDecision.action}|${this._stableDecision.severity}`;
+
+    if (rawKey === stableKey) {
+      this._pendingKey = null;
+      this._pendingSinceMs = nowMs;
+      // Keep live corridor numbers and tracks updated while holding stabilized action/message
+      this._stableDecision = {
+        ...rawDecision,
+        action: this._stableDecision.action,
+        severity: this._stableDecision.severity,
+        messageEn: rawDecision.messageEn,
+        messageKn: rawDecision.messageKn
+      };
+      return this._stableDecision;
+    }
+
+    // Escalation persists 300 ms; de-escalation or side-switching persists 900 ms
+    const requiredMs = nextRank > prevRank ? 300 : 900;
+    if (this._pendingKey !== rawKey) {
+      this._pendingKey = rawKey;
+      this._pendingSinceMs = nowMs;
+    }
+
+    if (nowMs - this._pendingSinceMs >= requiredMs) {
+      this._stableDecision = rawDecision;
+      this._pendingKey = null;
+      return rawDecision;
+    }
+
+    return {
+      ...rawDecision,
+      action: this._stableDecision.action,
+      severity: this._stableDecision.severity,
+      overallRisk: this._stableDecision.overallRisk,
+      messageEn: this._stableDecision.messageEn,
+      messageKn: this._stableDecision.messageKn
+    };
   }
 
-  describeSceneCalm(isKannada = false) {
-    if (!this.tracks || this.tracks.length === 0) {
-      return isKannada ? 'ಮುಂದೆ ದಾರಿ ಸ್ಪಷ್ಟವಾಗಿದೆ.' : 'Path ahead is clear.';
-    }
-    const primary = this.tracks[0];
-    const dist = this.formatCleanMeters(primary.distanceMeters);
-    if (isKannada) {
-      return `ಮುಂದೆ ${dist} ದೂರದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.`;
-    }
-    const where = primary.zone === 'Center' ? 'ahead' : `on your ${primary.zone.toLowerCase()}`;
-    if (this.tracks.length === 1) {
-      return `${primary.label} ${dist} ${where}.`;
-    }
-    const second = this.tracks[1];
-    const secondWhere = second.zone === 'Center' ? 'ahead' : `on your ${second.zone.toLowerCase()}`;
-    return `${primary.label} ${dist} ${where}, and ${second.label} ${secondWhere}.`;
-  }
-
-  answerYesNoQuestion(questionKind, sourceActive, isKannada = false) {
-    if (!sourceActive) {
-      return isKannada
-        ? 'ಇಲ್ಲ, ಕ್ಯಾಮೆರಾ ಆಫ್ ಆಗಿದೆ. ಸ್ಟಾರ್ಟ್ ಲೈವ್ ಕ್ಯಾಮ್ ಎಂದು ಹೇಳಿ.'
-        : 'Camera is off. Say start live cam first.';
-    }
-
-    const vehicleClasses = new Set(['car', 'bus', 'truck', 'motorcycle', 'bicycle']);
-    const vehicles = this.tracks.filter((t) => vehicleClasses.has(t.label));
-    const decision = this.latestDecision;
-    const corridors = decision ? decision.corridors : { Left: 100, Center: 100, Right: 100 };
-
-    const whereText = (t) => (t.zone === 'Center' ? 'ahead' : `on your ${t.zone.toLowerCase()}`);
-
-    if (questionKind === 'TRAFFIC_FREE') {
-      if (vehicles.length === 0) {
-        return isKannada ? 'ಹೌದು, ಟ್ರಾಫಿಕ್ ಮುಕ್ತವಾಗಿದೆ.' : 'Yes, traffic is free.';
-      }
-      const v = vehicles[0];
-      return isKannada
-        ? `ಇಲ್ಲ, ${this.formatCleanMeters(v.distanceMeters)} ದೂರದಲ್ಲಿ ವಾಹನ ಇದೆ.`
-        : `No, ${v.label} ${this.formatCleanMeters(v.distanceMeters)} ${whereText(v)}.`;
-    }
-
-    if (questionKind === 'ANY_TRAFFIC') {
-      if (vehicles.length > 0) {
-        const v = vehicles[0];
-        return isKannada
-          ? `ಹೌದು, ${this.formatCleanMeters(v.distanceMeters)} ದೂರದಲ್ಲಿ ವಾಹನ ಇದೆ.`
-          : `Yes, ${v.label} ${this.formatCleanMeters(v.distanceMeters)} ${whereText(v)}.`;
-      }
-      return isKannada ? 'ಇಲ್ಲ, ಯಾವುದೇ ವಾಹನ ಕಾಣಿಸುತ್ತಿಲ್ಲ.' : 'No, no vehicles detected.';
-    }
-
-    if (questionKind === 'SIDE_CLEAR_LEFT' || questionKind === 'SIDE_CLEAR_RIGHT') {
-      const side = questionKind === 'SIDE_CLEAR_LEFT' ? 'Left' : 'Right';
-      const sideBlocker = this.tracks.find((t) => t.zone === side && t.distanceMeters <= 2.8);
-      if (!sideBlocker && corridors[side] >= 70) {
-        return `Yes, ${side.toLowerCase()} is clear.`;
-      }
-      return sideBlocker
-        ? `No, ${sideBlocker.label} ${this.formatCleanMeters(sideBlocker.distanceMeters)} on your ${side.toLowerCase()}.`
-        : `No, ${side.toLowerCase()} is blocked.`;
-    }
-
-    if (questionKind === 'PATH_CLEAR') {
-      const centerBlocker = this.tracks.find((t) => t.zone === 'Center' && t.distanceMeters <= 2.8);
-      if (!centerBlocker && corridors.Center >= 70 && (!decision || decision.severity !== 'danger')) {
-        return isKannada ? 'ಹೌದು, ಮುಂದೆ ದಾರಿ ಸುರಕ್ಷಿತವಾಗಿದೆ.' : 'Yes, path ahead is clear.';
-      }
-      const blocker = centerBlocker || this.tracks[0];
-      return blocker
-        ? `No, ${blocker.label} ${this.formatCleanMeters(blocker.distanceMeters)} ${whereText(blocker)}.`
-        : 'No, obstacle ahead.';
-    }
-
-    if (questionKind === 'ANY_OBSTACLE') {
-      if (this.tracks.length === 0) {
-        return isKannada ? 'ಇಲ್ಲ, ಮುಂದೆ ಯಾವುದೇ ಅಡಚಣೆ ಇಲ್ಲ.' : 'No, nothing detected ahead.';
-      }
-      const top = this.tracks[0];
-      return `Yes, ${top.label} ${this.formatCleanMeters(top.distanceMeters)} ${whereText(top)}.`;
-    }
-
-    return this.describeSceneCalm(isKannada);
-  }
-
-  evaluateDecision(tracks, nowMs) {
+  evaluateDecision(tracks, nowMs, sceneContext) {
     const corridorPenalty = { Left: 0, Center: 0, Right: 0 };
     for (const t of tracks) {
-      const penalty = Math.max(0, Math.min(1, (3.6 - t.distanceMeters) / 2.8));
+      const penalty = Math.max(0, Math.min(1, (3.4 - t.distanceMeters) / 2.6));
       corridorPenalty[t.zone] = Math.max(corridorPenalty[t.zone], penalty);
+    }
+
+    const seg = sceneContext && sceneContext.segmentationActive ? sceneContext : null;
+    const roadZones = new Set(seg ? seg.roadZones : []);
+    const wallZones = new Set(seg ? seg.wallZones : []);
+    const stairsZones = new Set(seg ? seg.stairsZones : []);
+    const doorZones = new Set(seg ? seg.doorZones : []);
+
+    if (seg) {
+      for (const zName of ['Left', 'Center', 'Right']) {
+        const zStats = seg.zones[zName];
+        if (zStats.wallRatio >= 0.48 || zStats.barrierRatio >= 0.6) {
+          corridorPenalty[zName] = Math.max(corridorPenalty[zName], 0.72);
+        }
+        if (zStats.roadRatio >= 0.25) {
+          corridorPenalty[zName] = Math.max(corridorPenalty[zName], 0.75);
+        }
+        if (zStats.stairsRatio >= 0.12) {
+          corridorPenalty[zName] = Math.max(corridorPenalty[zName], 0.8);
+        }
+      }
     }
 
     const leftScore = Math.round((1 - corridorPenalty.Left) * 100);
     const centerScore = Math.round((1 - corridorPenalty.Center) * 100);
     const rightScore = Math.round((1 - corridorPenalty.Right) * 100);
 
+    const isSideClear = (sideName, score) => {
+      if (score < 60) return false;
+      if (roadZones.has(sideName) || stairsZones.has(sideName) || wallZones.has(sideName)) return false;
+      if (seg && seg.zones[sideName].walkableRatio < 0.16) return false;
+      return true;
+    };
+
+    const leftClearEnough = isSideClear('Left', leftScore);
+    const rightClearEnough = isSideClear('Right', rightScore);
+
+    const centerThreat =
+      tracks.find((t) => t.zone === 'Center' && t.label !== 'wall' && t.riskLevel !== 'SAFE') ||
+      tracks.find((t) => t.zone === 'Center' && t.riskLevel !== 'SAFE') ||
+      tracks.find((t) => t.zone === 'Center' && t.label !== 'wall') ||
+      tracks.find((t) => t.zone === 'Center') ||
+      null;
+    const dangerTrack = tracks.find((t) => t.riskLevel === 'DANGER') || null;
+    const cautionTrack =
+      tracks.find((t) => t.riskLevel === 'CAUTION' && t.label !== 'wall') ||
+      tracks.find((t) => t.riskLevel === 'CAUTION') ||
+      null;
     const top = tracks[0] || null;
-    const centerThreat = tracks.find((t) => t.zone === 'Center') || null;
     const minDist = top ? top.distanceMeters : null;
     const minTtc = tracks.reduce((acc, t) => Math.min(acc, t.ttcSeconds), 99);
 
     let action = 'CONTINUE';
     let severity = 'safe';
+    let priority = 'normal';
+    let uncertain = false;
     let messageEn = 'Path clear.';
     let messageKn = 'ಮುಂದೆ ದಾರಿ ಸುರಕ್ಷಿತವಾಗಿದೆ.';
 
-    if (top && (top.riskLevel === 'DANGER' || (centerThreat && centerThreat.distanceMeters <= 1.2))) {
-      const blocker = centerThreat || top;
-      if (leftScore >= 60 && leftScore >= rightScore + 15) {
-        action = 'MOVE LEFT';
-        severity = 'danger';
-        messageEn = `Stop. ${blocker.label} ahead. Move left.`;
-        messageKn = `ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.`;
-      } else if (rightScore >= 60 && rightScore >= leftScore + 15) {
-        action = 'MOVE RIGHT';
-        severity = 'danger';
-        messageEn = `Stop. ${blocker.label} ahead. Move right.`;
-        messageKn = `ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.`;
+    const centerVehicle = tracks.find(
+      (t) => t.zone === 'Center' && VEHICLE_CLASSES.has(t.label) && t.distanceMeters <= 3.5
+    ) || null;
+    const hasSpecificCenterObject = centerThreat && centerThreat.label !== 'wall' && centerThreat.distanceMeters <= 2.6;
+
+    // Priority 1: Stairs ahead
+    if (stairsZones.has('Center')) {
+      action = 'STOP';
+      severity = 'danger';
+      priority = 'emergency';
+      messageEn = 'Stairs ahead. Stop and check.';
+      messageKn = 'ಮುಂದೆ ಮೆಟ್ಟಿಲುಗಳಿವೆ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
+    }
+    // Priority 2: Vehicle in center, or open road when no closer non-wall obstacle takes precedence
+    else if (centerVehicle || (roadZones.has('Center') && !hasSpecificCenterObject && !dangerTrack)) {
+      action = 'STOP';
+      severity = 'danger';
+      priority = 'emergency';
+      const obj = centerVehicle ? centerVehicle.friendlyLabel : 'Road';
+      const dist = centerVehicle ? formatSpokenDistance(centerVehicle.distanceMeters) : 'ahead';
+      messageEn = centerVehicle
+        ? `Stop. ${obj} ahead, ${dist}. Check for traffic.`
+        : 'Road ahead. Stop and check.';
+      messageKn = 'ಮುಂದೆ ರಸ್ತೆ ಅಥವಾ ವಾಹನ ಇದೆ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
+    }
+    // Priority 3: Imminent Center DANGER (<= 1.2m or TTC <= 1.8s) or non-wall side DANGER (<= 0.6m)
+    else if (dangerTrack || (centerThreat && centerThreat.distanceMeters <= 1.2)) {
+      severity = 'danger';
+      priority = 'emergency';
+      const blocker = (centerThreat && centerThreat.distanceMeters <= 1.2) ? centerThreat : dangerTrack;
+      const obj = blocker.friendlyLabel;
+      const dist = formatSpokenDistance(blocker.distanceMeters);
+
+      if (leftClearEnough && (!rightClearEnough || leftScore >= rightScore + 10)) {
+        action = 'KEEP LEFT';
+        messageEn = `Stop. ${obj} ahead, ${dist}. Keep left.`;
+        messageKn = 'ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.';
+      } else if (rightClearEnough && (!leftClearEnough || rightScore >= leftScore + 10)) {
+        action = 'KEEP RIGHT';
+        messageEn = `Stop. ${obj} ahead, ${dist}. Keep right.`;
+        messageKn = 'ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.';
       } else {
         action = 'STOP';
-        severity = 'danger';
-        messageEn = `Stop. ${blocker.label} very close.`;
-        messageKn = `ನಿಲ್ಲಿ. ತುಂಬಾ ಹತ್ತಿರದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.`;
+        messageEn = `Stop. ${obj} ahead, ${dist}. Turn to find a way around.`;
+        messageKn = 'ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
       }
-    } else if (centerThreat && centerThreat.distanceMeters <= 2.8) {
+    }
+    // Priority 4: Specific Center CAUTION, or non-wall side caution before far wall caution
+    else if (centerThreat && centerThreat.riskLevel === 'CAUTION' && (centerThreat.label !== 'wall' || !cautionTrack || cautionTrack.label === 'wall')) {
       severity = 'caution';
-      const distStr = this.formatCleanMeters(centerThreat.distanceMeters);
-      if (leftScore >= rightScore) {
-        action = 'SLIGHT LEFT';
-        messageEn = `${centerThreat.label} ${distStr} ahead. Keep left.`;
-        messageKn = `ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಸ್ವಲ್ಪ ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.`;
+      priority = 'high';
+      const obj = centerThreat.friendlyLabel;
+      const dist = formatSpokenDistance(centerThreat.distanceMeters);
+
+      if (leftScore < 60 && rightScore < 60) {
+        action = 'SLOW DOWN';
+        messageEn = `${obj} ahead, ${dist}. Slow down.`;
+        messageKn = 'ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ನಿಧಾನವಾಗಿ ನಡೆಯಿರಿ.';
+      } else if (leftClearEnough && (!rightClearEnough || leftScore >= rightScore)) {
+        action = 'KEEP LEFT';
+        messageEn = `${obj} ahead, ${dist}. Keep left.`;
+        messageKn = 'ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.';
+      } else if (rightClearEnough) {
+        action = 'KEEP RIGHT';
+        messageEn = `${obj} ahead, ${dist}. Keep right.`;
+        messageKn = 'ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.';
       } else {
-        action = 'SLIGHT RIGHT';
-        messageEn = `${centerThreat.label} ${distStr} ahead. Keep right.`;
-        messageKn = `ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಸ್ವಲ್ಪ ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.`;
+        action = 'SLOW DOWN';
+        messageEn = `${obj} ahead, ${dist}. Slow down.`;
+        messageKn = 'ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ನಿಧಾನವಾಗಿ ನಡೆಯಿರಿ.';
       }
-    } else if (top && top.riskLevel === 'CAUTION') {
+    }
+    // Priority 5: Non-wall side caution object
+    else if (cautionTrack && cautionTrack.label !== 'wall') {
       severity = 'caution';
+      priority = 'normal';
       action = 'CAUTION';
-      messageEn = `${top.label} on your ${top.zone.toLowerCase()}.`;
-      messageKn = `${top.zone === 'Left' ? 'ಎಡಭಾಗದಲ್ಲಿ' : 'ಬಲಭಾಗದಲ್ಲಿ'} ಅಡಚಣೆ ಇದೆ.`;
+      const side = cautionTrack.zone.toLowerCase();
+      const dist = formatSpokenDistance(cautionTrack.distanceMeters);
+      messageEn = `${cautionTrack.friendlyLabel} on your ${side}, ${dist}.`;
+      messageKn = side === 'left' ? 'ಎಡಭಾಗದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.' : 'ಬಲಭಾಗದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.';
+    }
+    // Priority 6: Segmentation shows severe lack of walkable floor in center
+    else if (seg && seg.lowerWalkableCenter < 0.14 && !doorZones.has('Center')) {
+      uncertain = true;
+      severity = 'caution';
+      priority = 'high';
+      action = 'UNCERTAIN';
+      messageEn = 'Path uncertain. Stop and check.';
+      messageKn = 'ಮುಂದಿನ ದಾರಿ ಸ್ಪಷ್ಟವಾಗಿಲ್ಲ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
     }
 
-    // Sequential scan selection: prioritize unannounced danger/caution tracks cleanly
     let scanTarget = null;
     if (tracks.length > 0) {
       scanTarget = tracks.find((t) => !this.announcedTrackIds.has(t.id)) || tracks[0];
-      if (nowMs - this.lastScanAdvanceMs > 3000 && scanTarget) {
+      if (nowMs - this.lastScanAdvanceMs > 3500 && scanTarget) {
         this.announcedTrackIds.add(scanTarget.id);
         this.lastScanAdvanceMs = nowMs;
       }
     }
 
-    const decision = {
+    return {
       action,
       severity,
-      messageEn,
+      priority,
+      uncertain,
+      messageEn: capitalize(messageEn),
       messageKn,
       corridors: { Left: leftScore, Center: centerScore, Right: rightScore },
+      walkableClearance: { Left: leftClearEnough, Center: centerScore >= 70 && !uncertain, Right: rightClearEnough },
+      wallZones: Array.from(wallZones),
+      roadZones: Array.from(roadZones),
+      stairsZones: Array.from(stairsZones),
+      doorZones: Array.from(doorZones),
       tracks,
       scanTarget,
       nearestDistanceMeters: minDist,
       minTtcSeconds: minTtc < 90 ? minTtc : null,
-      overallRisk: severity === 'danger' ? 'DANGER' : severity === 'caution' ? 'CAUTION' : 'SAFE'
+      overallRisk: uncertain ? 'UNCERTAIN' : severity === 'danger' ? 'DANGER' : severity === 'caution' ? 'CAUTION' : 'SAFE'
     };
-    this.latestDecision = decision;
-    return decision;
+  }
+
+  describeScene(sourceActive, isKannada = false) {
+    if (!sourceActive) {
+      return isKannada ? 'ಕ್ಯಾಮೆರಾ ಆಫ್ ಆಗಿದೆ.' : 'Camera is off.';
+    }
+
+    const d = this.latestDecision;
+    const parts = [];
+
+    if (d && d.stairsZones.length > 0) parts.push('Stairs ahead');
+    if (d && d.doorZones.includes('Center')) parts.push('Doorway ahead');
+    if (d && d.roadZones.length > 0) parts.push(`Road on ${d.roadZones.join(' and ').toLowerCase()}`);
+
+    for (const t of this.tracks.slice(0, 2)) {
+      const where = t.zone === 'Center' ? 'ahead' : `on your ${t.zone.toLowerCase()}`;
+      parts.push(`${t.friendlyLabel} ${where}, ${formatSpokenDistance(t.distanceMeters)}`);
+    }
+
+    if (parts.length === 0) {
+      if (d && d.uncertain) {
+        return 'Path uncertain. Stop and check.';
+      }
+      return isKannada
+        ? 'ಹತ್ತಿರದಲ್ಲಿ ಯಾವುದೇ ಅಡಚಣೆ ಕಾಣಿಸುತ್ತಿಲ್ಲ.'
+        : 'No obstacles detected nearby.';
+    }
+
+    return capitalize(`${parts.join('. ')}.`);
+  }
+
+  describeSide(side, sourceActive) {
+    if (!sourceActive) return 'Camera is off.';
+    const d = this.latestDecision;
+    const items = [];
+    if (d && d.wallZones.includes(side)) items.push('Wall');
+    if (d && d.roadZones.includes(side)) items.push('Road');
+    if (d && d.stairsZones.includes(side)) items.push('Stairs');
+
+    for (const t of this.tracks) {
+      if (t.zone !== side) continue;
+      if (t.label === 'wall' && items.includes('Wall')) continue;
+      items.push(`${t.friendlyLabel}, ${formatSpokenDistance(t.distanceMeters)}`);
+      if (items.length >= 2) break;
+    }
+
+    if (items.length === 0) {
+      if (d && d.walkableClearance[side]) {
+        return `No obstacle detected on your ${side.toLowerCase()}.`;
+      }
+      return `Cannot see your ${side.toLowerCase()} clearly.`;
+    }
+    return `On your ${side.toLowerCase()}: ${items.join(', ')}.`;
+  }
+
+  answerObstacleDistance(sourceActive) {
+    if (!sourceActive) return 'Camera is off.';
+    const target = this.tracks.find((t) => t.zone === 'Center') || this.tracks[0];
+    if (!target) return 'No obstacle detected right now.';
+    if (target.distanceUncertain) {
+      return `${target.friendlyLabel} ahead. Distance is approximate, ${formatSpokenDistance(target.distanceMeters)}.`;
+    }
+    return `${target.friendlyLabel} ahead, ${formatSpokenDistance(target.distanceMeters)}.`;
+  }
+
+  answerYesNoQuestion(questionKind, sourceActive, isKannada = false) {
+    if (!sourceActive) {
+      return isKannada ? 'ಇಲ್ಲ, ಕ್ಯಾಮೆರಾ ಆಫ್ ಆಗಿದೆ.' : 'Camera is off.';
+    }
+
+    const vehicles = this.tracks.filter((t) => VEHICLE_CLASSES.has(t.label));
+    const decision = this.latestDecision;
+
+    if (questionKind === 'TRAFFIC_FREE') {
+      if (vehicles.length === 0 && (!decision || decision.roadZones.length === 0)) {
+        return 'No vehicles detected, but check before crossing.';
+      }
+      if (vehicles.length > 0) {
+        const v = vehicles[0];
+        return `No. ${v.friendlyLabel} ahead, ${formatSpokenDistance(v.distanceMeters)}.`;
+      }
+      return 'Road ahead. Stop and check for traffic.';
+    }
+
+    if (questionKind === 'ANY_TRAFFIC') {
+      if (vehicles.length > 0) {
+        const v = vehicles[0];
+        return `Yes. ${v.friendlyLabel}, ${formatSpokenDistance(v.distanceMeters)}.`;
+      }
+      return 'No vehicles detected right now.';
+    }
+
+    if (questionKind === 'SIDE_CLEAR_LEFT' || questionKind === 'SIDE_CLEAR_RIGHT') {
+      const side = questionKind === 'SIDE_CLEAR_LEFT' ? 'Left' : 'Right';
+      if (decision && decision.walkableClearance[side]) {
+        return `Yes, ${side.toLowerCase()} appears clearer.`;
+      }
+      const sideBlocker = this.tracks.find((t) => t.zone === side && t.distanceMeters <= 2.8);
+      if (sideBlocker) {
+        return `No. ${sideBlocker.friendlyLabel} on your ${side.toLowerCase()}, ${formatSpokenDistance(sideBlocker.distanceMeters)}.`;
+      }
+      return 'Not sure. Please stop and check.';
+    }
+
+    if (questionKind === 'PATH_CLEAR') {
+      if (!decision || decision.uncertain) {
+        return 'Not sure. Please stop and check.';
+      }
+      const centerBlocker = this.tracks.find((t) => t.zone === 'Center' && t.distanceMeters <= 2.8);
+      if (decision.stairsZones.includes('Center')) return 'No. Stairs ahead. Stop and check.';
+      if (centerBlocker) {
+        return `No. ${centerBlocker.friendlyLabel} ahead, ${formatSpokenDistance(centerBlocker.distanceMeters)}.`;
+      }
+      if (decision.severity === 'danger') {
+        return 'No. Obstacle ahead. Stop and check.';
+      }
+      return 'Path ahead appears clear. Keep using your cane.';
+    }
+
+    if (questionKind === 'ANY_OBSTACLE') {
+      const target = this.tracks.find((t) => t.zone === 'Center' && t.distanceMeters <= 3.5) || this.tracks[0];
+      if (!target) return 'No obstacles detected ahead.';
+      return `Yes. ${target.friendlyLabel} ahead, ${formatSpokenDistance(target.distanceMeters)}.`;
+    }
+
+    return this.describeScene(sourceActive, isKannada);
   }
 }

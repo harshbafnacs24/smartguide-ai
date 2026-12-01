@@ -1,0 +1,16 @@
+{
+  "name": "SmartGuide AI",
+  "short_name": "SmartGuide",
+  "description": "Voice-first assistive navigation web app for visually impaired users",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#38bdf8",
+  "icons": [
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

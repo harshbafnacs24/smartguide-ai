@@ -1,146 +1,121 @@
-# SmartGuide AI — Complete Technical & Project Documentation
+# SmartGuide AI — Complete Project Overview & Teacher Presentation Guide
 
-> **Purpose:** Voice-first, dual-layer assistive navigation web application for blind and visually impaired users. Built to run in Chrome/Edge on laptops or smartphones without requiring Unity or native Android APK compilation.
-
-*(Note: This project uses **OpenStreetMap Nominatim + OSRM** for maps/routing and **TensorFlow.js COCO-SSD** for AI vision — no external LLM/Ollama server is required.)*
+> **What SmartGuide AI Is:** A privacy-first, voice-operated assistive navigation web application built for blind and visually impaired users. It combines **GPS destination guidance**, **on-device AI object detection**, **semantic walkable-space segmentation**, **personalized nickname wake-phrase privacy**, and **calm spoken + haptic alerts**—running directly in a mobile or laptop browser.
+>
+> **Important Safety Principle:** SmartGuide AI is an **assistive supplement**, not a replacement for a white cane, guide dog, or orientation and mobility training.
 
 ---
 
-## 1. High-Level System Architecture
-
-SmartGuide AI combines two parallel layers into a single, calm spoken interface:
+## 1. Complete System Flow (How Everything Works Together)
 
 ```mermaid
 flowchart TB
-    User["Blind User (Voice + 1 Initial Tap)"] -->|Speech| ASR["Web Speech API (SpeechRecognition)"]
-    ASR --> Intent["parseVoiceIntent() + Dialogue Manager"]
+    Setup["First-Time Setup (Language, Permissions, Personal Nickname)"] --> WakeGate["Wake-Phrase Gate (Must Start With Nickname)"]
+    WakeGate -->|No Nickname| Discard["Ignored & Discarded (Privacy Protected)"]
+    WakeGate -->|Valid Command| Parser["parseVoiceIntent()"]
 
-    subgraph Layer2["Layer 2 — Local Obstacle Vision (Offline-Capable)"]
-        Cam["Live Camera (getUserMedia) / Upload / Demo Sim"] --> AI["TensorFlow.js + COCO-SSD (lite_mobilenet_v2)"]
-        AI --> Risk["RiskEngine (Distance, Tracking, TTC, L/C/R Corridors)"]
-        Risk --> QnA["Yes/No Q&A & Calm Hazard Pacing"]
+    subgraph Vision["Layer 2 — Offline-Capable Local Vision"]
+        Cam["Camera / Photo / Demo Sim"] --> Coco["COCO-SSD (80 Objects, ~170ms)"]
+        Cam --> Seg["SegFormer-B0 ADE20K ONNX (Walls/Floor/Road/Stairs, ~900ms)"]
+        Cam --> Wall["WallDetector (Fast Pixel Fallback)"]
+        Coco --> Risk["RiskEngine (Walkable Path, Uncertainty, TTC, L/C/R Corridors)"]
+        Seg --> Risk
+        Wall --> Risk
     end
 
-    subgraph Layer1["Layer 1 — Global Walking Navigation"]
-        GPS["Browser Geolocation API (or Demo GPS)"] --> Nav["GlobalNavigationManager"]
-        Nav --> Backend["Node.js / Express Backend (server.js)"]
-        Backend --> Nom["OpenStreetMap Nominatim (Geocoding)"]
-        Backend --> OSRM["OSRM Foot Router (Walking Steps)"]
-        Nav --> MiniMap["OSM Tile + Polyline Canvas Mini-Map"]
+    subgraph Nav["Layer 1 — GPS & Destination Guidance"]
+        GPS["Geolocation + Phone Compass"] --> NavMgr["GlobalNavigationManager"]
+        NavMgr --> Server["Node.js / Express (server.js)"]
+        Server --> Nom["OpenStreetMap Nominatim (Search)"]
+        Server --> OSRM["OSRM Foot Router (Walking Route)"]
     end
 
-    Intent --> Layer2
-    Intent --> Layer1
-    QnA -->|Priority Speech + Beeps + Vibration| TTS["AudioVoiceManager (SpeechSynthesis + Web Audio)"]
-    Nav -->|Single-Step Turn Guidance| TTS
+    Parser --> Vision
+    Parser --> Nav
+    Risk -->|Priority 1 & 3| Audio["AudioVoiceManager (Priority TTS + Web Audio + Haptics)"]
+    NavMgr -->|Priority 2| Audio
 ```
 
 ---
 
-## 2. Part-by-Part Breakdown of Technologies & Components
+## 2. All Tools, Models & Technologies Used (Quick Reference Table)
 
-### A. Backend Server (`server.js` & `package.json`)
-- **Runtime & Framework:** **Node.js** with **Express (`^5.1.0`)**.
-- **HTTPS Support for Phones:** Uses **`selfsigned` (`^2.4.1`)** when launched with `npm run https` (`node server.js --https`), generating a **SHA-256** TLS certificate with Subject Alternative Names (`localhost`, `127.0.0.1`, and LAN IPv4 addresses) so mobile browsers allow Camera and GPS over local Wi-Fi.
-- **Port Fallback (`listenWithFallback`):** Automatically tries consecutive ports (up to 10 attempts) if port `3000` (or `3443`) is busy (`EADDRINUSE`), preventing startup crashes.
-- **Local Asset Hosting:** Serves frontend files from `public/`, browser-ready AI scripts from `node_modules` (`/vendor/tfjs` and `/vendor/coco-ssd`), and locally cached model weights from `public/models/lite_mobilenet_v2/`.
-- **API Endpoints:**
-  - `GET /api/health` — Reports server status, HTTPS state, offline AI model availability, LAN IP addresses, and port.
-  - `GET /api/geocode` — Proxies place searches to **OpenStreetMap Nominatim** (`nominatim.openstreetmap.org/search`) with a ~50 km GPS `viewbox` bias, `SmartGuideAI-Web/1.0` User-Agent header, and a `1050 ms` rate-limit guard (respecting Nominatim's 1 req/s policy).
-  - `GET /api/route` — Proxies walking route requests to **OSRM Foot Router** (`router.project-osrm.org/route/v1/foot`) returning distance, duration, GeoJSON polyline coordinates, and turn-by-turn steps. If OSRM is unreachable/offline, automatically computes an **Offline Straight-Line Fallback** using Haversine distance and compass bearing.
-  - `POST /api/sos` — Logs emergency SOS events with timestamp and GPS coordinates to `logs/emergency_share.jsonl`.
-
----
-
-### B. Frontend UI, Themes & Accessibility (`public/index.html`, `public/styles.css`, `public/logo.svg`)
-- **Pure Web Standards:** Semantic **HTML5**, modern **CSS3** (CSS variables, Flexbox, CSS Grid, backdrop blur), and modular **ES6+ JavaScript** (`type="module"`).
-- **Custom Logo & Favicon (`public/logo.svg`):** Vector compass-shield icon with forward beacon arrow and acoustic sonar waves.
-- **Accessibility Features:**
-  - `aria-live="assertive"` guidance banner (`#main-guidance`) for screen readers.
-  - **One-Tap Hands-Free Blind Mode:** A large top button (`#handsFreeStartBtn`) plus first-tap-anywhere activation unlocks browser audio, microphone, and GPS in a single tap.
-  - **Live Dialogue Bar (`#voiceDialogueLine`):** Displays `Heard: "..." → Assistant: ...` for easy verification during demos.
-  - **Keyboard Shortcuts:** `Space` (listen for command), `R` (repeat last instruction), `F9` (trigger SOS).
-- **Light & Dark Themes:** CSS variable theme switching (`[data-theme="light"]` vs default dark theme), saved in `localStorage` (`smartguide.theme`) and controllable by voice (*"Light theme"* / *"Dark mode"*).
-- **Audio-Only Sonar Cover (`#audioOnlyCover`):** When **Preview: OFF** is selected (or *"Hide camera preview"* / *"Audio only"* is spoken), the video canvas is hidden behind an animated sonar ring while AI detection keeps running in the background.
+| Part of Project | Exact Tools / Libraries / APIs Used | What It Does | Works Offline? |
+| :--- | :--- | :--- | :--- |
+| **Backend Server** (`server.js`) | **Node.js**, **Express 5**, **`selfsigned`** | Serves the app, local AI bundles, optional SHA-256 HTTPS for mobile testing, and proxies map APIs + SOS logs. | Local server works offline; external map APIs need internet. |
+| **Object Detection** (`app.js`) | **TensorFlow.js** (`@tensorflow/tfjs`) + **COCO-SSD** (`lite_mobilenet_v2`) | Detects 80 everyday obstacles (people, cars, chairs, bicycles, tables, traffic lights) every ~170 ms. | **Yes** (cached in `public/models/lite_mobilenet_v2/`). |
+| **Scene & Wall Segmentation** (`sceneSegmentation.js`) | **ONNX Runtime Web** (`onnxruntime-web`) + **SegFormer-B0 ADE20K** (`model_quantized.onnx`, ~4.2 MB) | Classifies image pixels into 150 classes (`wall`, `floor`, `sidewalk`, `road`, `door`, `stairs`, `building`, `fence`, `column`) every ~900 ms. | **Yes** (cached in `public/models/segformer_ade20k/` + WASM in `/vendor/ort/`). |
+| **Wall Fallback** (`wallDetector.js`) | Custom **HTML5 Canvas** pixel-gradient analyzer | Detects flat close walls/barriers even if segmentation is disabled or fails to load. | **Yes** (pure JS). |
+| **Walkable-Space & Risk** (`riskEngine.js`) | Custom `RiskEngine` | Combines detections + segmentation to score Left/Center/Right paths, track approaching objects, detect uncertainty, and answer Yes/No questions. | **Yes** (pure JS). |
+| **Voice Input & Privacy** (`wakeWord.js`, `audioVoice.js`) | **Web Speech API** (`SpeechRecognition`), `processLocally` check | Checks if on-device recognition is supported; enforces `"Nickname + command"` at the start; never logs or saves transcripts. | Only if browser supports `processLocally`; otherwise needs internet & user consent. |
+| **Voice Output & Haptics** (`audioVoice.js`) | **Web Speech Synthesis** (`speechSynthesis`), **Web Audio API**, **Vibration API** (`navigator.vibrate`) | Speaks prioritized instructions in English/Kannada, plays warning tones, and vibrates on phones. | **Yes** (browser built-in). |
+| **Maps & GPS** (`navigation.js`) | **Geolocation API**, **DeviceOrientation API** (Compass), **OpenStreetMap Nominatim**, **OSRM**, **OSM Tiles** | Tracks user position/facing direction, searches places, computes walking routes, and draws mini-map. | Compass works offline; search, tiles & routing need internet. |
+| **Offline App Shell** (`sw.js`) | **Service Worker** + **Web App Manifest** (`manifest.webmanifest`) | Caches HTML/CSS/JS, TensorFlow/ONNX runtimes, and local AI model weights. | **Yes** (vision + RiskEngine + TTS). |
 
 ---
 
-### C. Live Camera, Media Input & AI Object Detection (`public/js/app.js` + `public/models/`)
-- **Live Camera (`getUserMedia`):** Uses `navigator.mediaDevices.getUserMedia` requesting the rear camera on phones (`facingMode: { ideal: 'environment' }`, `640×480`) and webcam on laptops.
-- **On-Device AI Model:** **TensorFlow.js (`@tensorflow/tfjs`)** + **COCO-SSD (`@tensorflow-models/coco-ssd`, `lite_mobilenet_v2`)** capable of recognizing **80 common object classes** (person, car, bus, truck, motorcycle, bicycle, chair, bench, stop sign, traffic light, etc.).
-- **100% Offline AI Weights:** Model `model.json` and 5 weight shards (`group1-shard1of5` to `group1-shard5of5`) are stored locally under `public/models/lite_mobilenet_v2/`, so object detection works without internet access.
-- **Inference Loop (`loopFrame`):** Runs `model.detect(...)` approximately every `140 ms` (~7 inferences/sec) for smooth performance on laptops and phones.
-- **Demo Reliability Fallbacks:**
-  - **Photo / Video Upload:** Lets you test obstacle detection on saved images or street videos.
-  - **Demo Sim (`drawSimulatedCorridorFrame`):** Renders a synthetic moving pedestrian and stationary bench corridor so the full risk + audio pipeline can be demonstrated even without a webcam.
+## 3. Feature-by-Feature Explanation (How to Explain Each Part to Your Teacher)
+
+### Feature 1: First-Time Accessible Setup & Personal Nickname (`storageSettings.js`, `app.js`)
+- **Why we built it:** A blind user cannot easily tap small menus, and needs a personal assistant wake name so random nearby conversations don't trigger the app.
+- **How it works:**
+  1. On first launch, the app explains permissions (Microphone, Camera, Location), lets the user test voice output, and speaks: *"Welcome to SmartGuide. Let's personalize your assistant. What would you like to call me?"*
+  2. The user chooses a nickname (e.g., **Milo**, **Nova**, **Buddy**), confirms it by voice (`"Yes"`), and it is saved **only locally** in browser `localStorage`—never sent to any backend server.
+  3. On future visits, it skips setup and greets: **`"Milo is ready."`**
+
+### Feature 2: Privacy-First Wake Phrase & Privacy Mode (`wakeWord.js`, `audioVoice.js`)
+- **Why we built it:** When a blind person walks with a friend, their conversation should never accidentally trigger navigation or be recorded.
+- **How it works:**
+  1. **Strict Wake-Phrase Gate:** `extractWakeCommand()` checks that the nickname appears at the **beginning** of the command (e.g., `"Milo, is the path clear?"`). Sentences like *"I am going to college with my friend"* or *"Navigate to college"* (without `Milo`) are immediately ignored and discarded before `parseVoiceIntent()`.
+  2. **Zero Storage/Logging:** No microphone audio is recorded, and ordinary speech transcripts are never saved or logged.
+  3. **Honest On-Device Check:** `checkLocalSpeechSupport()` checks the browser's `SpeechRecognition.available({ processLocally: true })` API. When the browser lacks local speech packs, the app informs the user honestly and asks for explicit consent before using online recognition.
+  4. **Privacy Mode:** Saying **`"Milo, privacy mode"`** (or pressing the Privacy button) immediately shuts off microphone listening while allowing camera obstacle safety alerts to continue.
+
+### Feature 3: Dual-Model Obstacle, Wall & Walkable-Space Detection (`sceneSegmentation.js`, `wallDetector.js`, `riskEngine.js`)
+- **Why we improved it:** Standard object detectors like COCO-SSD recognize people, chairs, and cars—but **do not have classes for walls, floors, sidewalks, roads, or stairs**.
+- **How it works:**
+  1. **COCO-SSD (~170 ms)** detects discrete objects (`person`, `car`, `chair`, etc.).
+  2. **SegFormer-B0 ADE20K (~900 ms)** runs semantic pixel segmentation in ONNX Runtime Web (WASM) to identify **walls, floors, sidewalks, roads, doors, and stairs** across Left, Center, and Right corridors plus the lower walking area.
+  3. **WallDetector** acts as an instant pixel-level backup if segmentation is turned off on a slow phone.
+  4. **Walkable-Space Safety Logic (`RiskEngine`):**
+     - Detects **stairs** and **roads/vehicles** in front and warns `"Stairs ahead. Please stop and check."` or `"Road or vehicle ahead. Please stop and check."`
+     - Only suggests `"Path appears clearer on the left/right"` when that corridor has confirmed walkable space and **no road, stairs, or wall**.
+     - Never recommends stepping into traffic or claims guaranteed safety; if the path is unclear, says `"Walking path is uncertain. Please stop and check."`
+
+### Feature 4: Smart Tracking, Priority Voice & Haptics (`riskEngine.js`, `audioVoice.js`)
+- **Why we built it:** Constant robotic narration overwhelms blind users and hides urgent danger.
+- **How it works:**
+  - **Multi-Frame Tracking:** Smooths estimated distances across frames, detects approaching objects (`closingSpeed > 0.25 m/s`), and refuses to announce exact meter numbers when monocular distance is uncertain (`wall` or low confidence).
+  - **5-Level Priority System:**
+    1. `EMERGENCY` (immediate `"Stop"` + strong vibration `[160, 70, 160]` + high tone) — interrupts lower alerts.
+    2. `NAVIGATION` (turn/direction updates — never interrupts `EMERGENCY`).
+    3. `OBSTACLE` (moderate warning + short vibration `75 ms` + gentle tone).
+    4. `DESCRIPTION` (user-asked questions like `"Milo, describe my surroundings"`).
+    5. `STATUS` (low-urgency updates; silent during normal clear walking).
+
+### Feature 5: Interactive Voice Navigation & Question Answering (`navigation.js`, `app.js`)
+- **How it works:**
+  - Saying **`"Milo, navigate to hospital"`** automatically turns on GPS, camera obstacle monitoring, and the RiskEngine together—no manual menu clicking needed.
+  - Uses **OpenStreetMap Nominatim** (destination search) and **OSRM Foot Router** (walking route), plus the phone's **Compass & GPS movement** to tell the user if they are facing the right way (`"You are moving in the right direction"` vs `"Turn slightly right"`).
+  - If GPS signal is weak (`> 45 m` accuracy) or internet is offline, the app reports the limitation honestly rather than inventing locations.
+  - Answers direct questions from live sensor/vision data:
+    - `"Milo, what is in front of me?"` / `"Milo, describe my surroundings"`
+    - `"Milo, is the path clear?"` / `"Milo, is there an obstacle ahead?"`
+    - `"Milo, what is on my left?"` / `"Milo, what is on my right?"`
+    - `"Milo, how far is the obstacle?"` / `"Milo, how far is my destination?"`
+
+### Feature 6: Accessibility, Light/Dark Themes & Offline PWA (`index.html`, `styles.css`, `sw.js`)
+- Semantic HTML (`aria-live="assertive"`, `aria-pressed`, keyboard shortcuts `Space` / `R` / `F9`), compatible with **Android TalkBack**.
+- **Preview ON/OFF** hides the camera video behind an Audio-Only Sonar card while AI keeps scanning.
+- **Light & Dark Themes** for low-vision visibility preferences.
+- **Service Worker (`sw.js`)** caches the app shell and both local AI models so obstacle detection, segmentation, RiskEngine, and SpeechSynthesis keep working offline.
 
 ---
 
-### D. Risk Engine, Corridor Planning & Yes/No Q&A (`public/js/riskEngine.js`)
-- **Distance Estimation (`estimateDistanceMeters`):** Approximates obstacle distance (`0.4 m` to `12.0 m`) using bounding-box height/area ratio combined with real-world height priors (`REAL_HEIGHT_PRIORS_M`, e.g., `person: 1.65 m`, `car: 1.5 m`, `chair: 0.85 m`).
-- **Multi-Frame Tracking & TTC (`update`):** Matches detections across frames by class and centroid proximity, smooths distance, and calculates closing speed and **Time-To-Collision (TTC)** (`distance / closingSpeed`).
-- **Safe Corridor Scoring (`evaluateDecision`):** Divides the camera frame into **Left (`<34%`)**, **Center (`34%–66%`)**, and **Right (`>66%`)** zones, computing a `0–100%` clearance score for each.
-- **Safety-First Decision Output:** Produces concise, calm actions: `STOP`, `MOVE LEFT`, `MOVE RIGHT`, `SLIGHT LEFT`, `SLIGHT RIGHT`, `CAUTION`, or `CONTINUE`.
-- **Direct Yes / No Decision Q&A (`answerYesNoQuestion`):** Answers real-time spoken questions using tracked objects and corridor scores:
-  - *"Is the traffic free?"* / *"Is there traffic?"* (checks `car`, `bus`, `truck`, `motorcycle`, `bicycle`)
-  - *"Is it safe to walk?"* / *"Can I cross?"* (checks Center corridor)
-  - *"Can I go left?"* / *"Is right clear?"* (checks Left/Right corridors)
-  - *"Is anything ahead?"* / *"What is ahead?"* (`describeSceneCalm`)
+## 4. 2-Minute Live Demo Flow for Your Teacher
 
----
-
-### E. Voice Recognition, Calm TTS & Audio/Haptics (`public/js/audioVoice.js`)
-- **Speech Recognition (ASR):** Uses the browser **Web Speech API** (`SpeechRecognition` / `webkitSpeechRecognition`) with continuous turn-taking: automatically pauses listening while TTS is speaking (so the app never hears itself) and resumes `420–550 ms` after speech finishes.
-- **Text-to-Speech (TTS):** Uses **`window.speechSynthesis`** (`SpeechSynthesisUtterance`) with **English (`en-US`)** and **Kannada (`kn-IN`)** voice support.
-- **Anti-Clumping & Calm Pacing:**
-  - Drops stale non-emergency messages whenever `speechSynthesis.speaking` is active so instructions never queue up into delayed clutter.
-  - Speaks on state changes or spaced cooldowns (`1.8–3.8 s` for danger, `4.2–7.5 s` for steady caution), and announces `"Path clear."` once after returning safely from a hazard.
-- **Proximity Audio & Vibration:** Uses **Web Audio API** (`AudioContext` sine/triangle tone pulses) and **`navigator.vibrate`** haptic alerts on supported Android phones.
-- **Intent Parser (`parseVoiceIntent`):** Maps natural phrases to actions (`START_CAMERA`, `STOP_CAMERA`, `HIDE_PREVIEW`, `SHOW_PREVIEW`, `THEME`, `YES_NO`, `SCAN`, `START_NAV`, `HOW_FAR`, `OVERVIEW`, `NEXT_STEP`, `PREV_STEP`, `WHERE_TO_GO`, `CLEAR_ROUTE`, `PAUSE`, `RESUME`, `REPEAT`, `SET_LANG`, `HELP`, `SOS`, `NAVIGATE`).
-
----
-
-### F. Global GPS & Interactive Navigation (`public/js/navigation.js`)
-- **GPS Location:** Uses the browser **Geolocation API** (`getCurrentPosition` + `watchPosition`) with automatic **Demo GPS** fallback (`12.9716, 77.5946`) indoors.
-- **Auto-Advancing Walking Turns:** When `watchPosition` detects the user within `22 meters` (`haversineMeters`) of the next turn waypoint, it automatically advances and speaks the next instruction.
-- **Interactive Multi-Turn Dialogue (`app.js`):**
-  - Saying *"Navigate"* asks *"Where would you like to go?"* and accepts the next spoken place name.
-  - If Geocoding returns multiple places, it reads up to 3 options aloud and accepts **"Option 1"**, **"Option 2"**, **"Option 3"**, or **"Nearest"**.
-  - Supports *"How far"*, *"Overview"*, *"Next step"*, *"Previous step"*, and *"Cancel navigation"*.
-- **Mini-Map Renderer (`drawMiniMap`):** HTML5 `<canvas>` fetching **OpenStreetMap raster tiles** (`tile.openstreetmap.org/{z}/{x}/{y}.png`) using Web Mercator projection, drawing the walking route polyline, active turn marker, origin/destination pins, and an offline grid fallback.
-
----
-
-## 3. Complete Directory Structure
-
-```text
-blind/
-├── package.json                 # Project metadata, npm scripts, and dependencies
-├── server.js                    # Express HTTP/HTTPS server & Nominatim/OSRM/SOS APIs
-├── README.md                    # Quick-start and voice command reference
-├── PROJECT_DOCUMENTATION.md     # Full technical documentation (this file)
-├── .gitignore                   # Excludes node_modules/ and logs/
-├── logs/                        # Created at runtime for SOS logs (emergency_share.jsonl)
-└── public/
-    ├── index.html               # Accessible semantic UI
-    ├── styles.css               # Dark & Light themes, responsive layout, sonar animation
-    ├── logo.svg                 # Custom SVG logo & favicon
-    ├── models/
-    │   └── lite_mobilenet_v2/   # Offline cached COCO-SSD model.json + 5 weight shards
-    └── js/
-        ├── app.js               # Main controller, camera/sim loop, interactive dialogue
-        ├── riskEngine.js        # Distance estimation, tracking, TTC, corridors, Yes/No Q&A
-        ├── audioVoice.js        # Web Speech ASR/TTS, turn-taking, beeps, intent parser
-        └── navigation.js        # GPS, Nominatim/OSRM routing, OSM mini-map renderer
-```
-
----
-
-## 4. Quick Teacher Demo Script (2-Minute Walkthrough)
-
-1. **Start the server:** Run `npm start` (or use VS Code Port Forwarding on `3000` for mobile Chrome).
-2. **Activate Hands-Free Mode:** Tap the top banner once; explain that a blind user never needs to click small buttons afterward.
-3. **Voice Camera Control:** Say **"Start live cam"** (or **"Start simulation"**), then **"Hide camera preview"** to demonstrate **Audio-Only Sonar Mode**.
-4. **Yes/No Decision Making:** Ask **"Is the traffic free?"** or **"Is it safe to walk?"** — show how it answers directly with **"Yes..."** or **"No..."** based on real-time detections.
-5. **Interactive Voice Navigation:** Say **"Navigate"** → answer **"Hospital"** → pick **"Option 1"** or **"Nearest"** → ask **"How far?"** and **"Next step"**.
-6. **Emergency & Bilingual Support:** Mention **English / Kannada** switching and **Emergency SOS** (`F9` or *"Emergency"*).
+1. **First-Time Nickname & Privacy:** Open the app, grant permissions, tap **Start Voice Nickname Setup**, and set nickname to **`Milo`**.
+2. **Show Privacy Filtering:** Speak `"Navigate to hospital"` *without* saying `"Milo"` → show that it is ignored. Now say **`"Milo, is the path clear?"`** → it activates and answers!
+3. **Show Wall & Walkable-Space Vision:** Say **`"Milo, start walking"`** (or click **Demo Sim**). Point at a wall or person and show `STOP` / `Path appears clearer on the left/right`, then toggle **`👁️ Preview: OFF`** to show **Audio-Only Mode**.
+4. **Show Privacy Mode:** Say **`"Milo, privacy mode"`** → show microphone stops while camera safety alerts remain active.
+5. **Show GPS Navigation:** Say **`"Milo, navigate to hospital"`** → show automatic route + direction alignment + **`"Milo, how far is my destination?"`**.

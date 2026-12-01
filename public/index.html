@@ -3,118 +3,245 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SmartGuide AI — Voice Navigation for the Visually Impaired</title>
+  <title>SmartGuide AI — Privacy-First Voice Navigation</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <a class="skip-link" href="#main-guidance">Skip to navigation guidance</a>
+  <a class="skip-link" href="#main-guidance">Skip to main guidance</a>
 
   <header class="topbar" role="banner">
     <div class="brand">
       <img src="/logo.svg" class="brand-logo" alt="SmartGuide AI Logo" width="46" height="46" />
       <div>
         <h1>SmartGuide AI</h1>
-        <p class="subtitle">Voice-First Assistive Navigation</p>
+        <p class="subtitle">Privacy-First Voice Assistive Navigation</p>
       </div>
     </div>
 
     <div class="topbar-controls">
-      <label class="control-pill" title="Voice &amp; Spoken Guidance Language">
-        <span>Language</span>
-        <select id="languageSelect" aria-label="Guidance language">
-          <option value="en-US" selected>English</option>
-          <option value="kn-IN">ಕನ್ನಡ (Kannada)</option>
-        </select>
-      </label>
+      <button id="privacyModeBtn" class="btn btn-secondary" type="button" aria-pressed="false" aria-label="Toggle Privacy Mode to stop microphone listening">
+        🔒 Privacy: OFF
+      </button>
 
-      <button id="themeToggleBtn" class="btn btn-secondary" type="button" aria-pressed="false" title="Switch Light / Dark theme">
+      <button id="settingsToggleBtn" class="btn btn-secondary" type="button" aria-expanded="false" aria-controls="settingsPanel">
+        ⚙️ Settings
+      </button>
+
+      <button id="themeToggleBtn" class="btn btn-secondary" type="button" aria-pressed="false" aria-label="Switch light or dark theme">
         ☀️ Light
       </button>
 
-      <button id="audioToggleBtn" class="btn btn-secondary" type="button" aria-pressed="true">
-        🔊 Audio: ON
-      </button>
-
-      <button id="sosBtn" class="btn btn-danger" type="button" title="Emergency SOS (Shortcut: F9)">
+      <button id="sosBtn" class="btn btn-danger" type="button" aria-label="Emergency SOS. Shortcut F9">
         🆘 SOS
       </button>
     </div>
   </header>
 
   <main class="layout">
+    <!-- Safety & Mobility Aid Disclaimer (Part 16) -->
+    <aside class="safety-notice" role="note" aria-label="Safety Notice">
+      <strong>Assistive Aid Notice:</strong> SmartGuide AI is an additional assistive tool and does <strong>not</strong> replace a white cane, guide dog, or orientation and mobility training. Never rely on camera or GPS alone to cross roads.
+    </aside>
+
+    <!-- Accessible First-Time Setup & Permissions Wizard (Part 1 & Part 11) -->
+    <section id="setupSection" class="card setup-card" aria-label="First-Time Voice and Permissions Setup" hidden>
+      <div class="card-header">
+        <div>
+          <h2>First-Time Setup &amp; Personalization</h2>
+          <p id="setupStatusText" class="status-text" aria-live="polite">Tap the big button below to do everything by voice (no typing needed).</p>
+        </div>
+        <button id="skipSetupBtn" class="btn btn-secondary" type="button" hidden>Close Setup</button>
+      </div>
+
+      <button id="fullVoiceSetupBtn" class="handsfree-hero" type="button" aria-label="Start full voice setup. Grants permissions, enables browser speech service if local speech is unavailable, and asks for your nickname by voice.">
+        <span class="handsfree-icon" aria-hidden="true">🎙️</span>
+        <span class="handsfree-copy">
+          <strong>Tap Here Once for Full Voice Setup (Speak Your Nickname)</strong>
+          <span>Enables microphone, camera, location &amp; browser speech service, then guides you completely by voice.</span>
+        </span>
+        <span class="handsfree-pill">VOICE</span>
+      </button>
+
+      <div class="setup-grid">
+        <div class="setup-block">
+          <h3>1. Language &amp; Voice Test</h3>
+          <div class="setup-row">
+            <label class="control-pill">
+              <span>Language</span>
+              <select id="setupLanguageSelect" aria-label="Preferred language">
+                <option value="en-US">English</option>
+                <option value="kn-IN">ಕನ್ನಡ (Kannada)</option>
+              </select>
+            </label>
+            <button id="testVoiceBtn" class="btn btn-primary" type="button">🔊 Test Voice Output</button>
+          </div>
+        </div>
+
+        <div class="setup-block">
+          <h3>2. Permissions &amp; Speech Privacy</h3>
+          <p id="speechPrivacyDisclosure" class="status-text">Checking browser speech recognition capabilities...</p>
+          <div class="perm-list" aria-live="polite">
+            <div>Microphone: <strong id="permMicStatus">Not checked</strong></div>
+            <div>Camera: <strong id="permCamStatus">Not checked</strong></div>
+            <div>Location: <strong id="permLocStatus">Not checked</strong></div>
+          </div>
+          <div class="setup-row">
+            <button id="requestPermsBtn" class="btn btn-primary" type="button">🔓 Grant Permissions</button>
+            <button id="installSpeechPackBtn" class="btn btn-secondary" type="button" hidden>⬇️ Install Offline Voice Pack</button>
+          </div>
+          <label class="switch-label" style="margin-top:8px;">
+            <input id="setupOnlineSpeechCheck" type="checkbox" />
+            <span>Allow browser online speech service when on-device speech is unavailable</span>
+          </label>
+        </div>
+
+        <div class="setup-block setup-nickname-block">
+          <h3>3. Choose Your Assistant's Nickname</h3>
+          <p class="status-text">You must say this nickname at the start of any voice command (for example: <em>"Milo, is the path clear?"</em>). Ordinary conversation without the nickname is ignored.</p>
+          <div class="setup-row">
+            <button id="voiceNicknameBtn" class="btn btn-primary btn-lg" type="button">🎙️ Speak Nickname by Voice</button>
+          </div>
+          <details style="margin-top:10px;">
+            <summary class="status-text" style="cursor:pointer;">No microphone? Type nickname instead</summary>
+            <div class="search-row" style="margin-top:8px;">
+              <input id="nicknameInput" type="text" maxlength="24" placeholder="Type nickname (e.g. Milo, Nova)" aria-label="Assistant nickname" />
+              <button id="confirmNicknameBtn" class="btn btn-accent" type="button">Save Nickname</button>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Accessible Settings Panel -->
+    <section id="settingsPanel" class="card settings-card" aria-label="Accessibility and Privacy Settings" hidden>
+      <div class="card-header">
+        <h2>Accessibility, Audio &amp; Privacy Settings</h2>
+        <button id="closeSettingsBtn" class="btn btn-secondary" type="button">✖ Close</button>
+      </div>
+      <div class="settings-grid">
+        <label class="switch-label">
+          <input id="speechToggle" type="checkbox" checked />
+          <span>Spoken Voice Guidance (TTS)</span>
+        </label>
+        <label class="switch-label">
+          <input id="soundCuesToggle" type="checkbox" checked />
+          <span>Audio Warning Tones</span>
+        </label>
+        <label class="switch-label">
+          <input id="vibrationToggle" type="checkbox" checked />
+          <span>Mobile Vibration Haptics</span>
+        </label>
+        <label class="switch-label">
+          <input id="segmentationToggle" type="checkbox" checked />
+          <span>Semantic Scene Segmentation (Walls, Floor, Sidewalk, Road)</span>
+        </label>
+        <label class="switch-label">
+          <input id="onlineSpeechToggle" type="checkbox" />
+          <span>Allow Online Speech Recognition (when local unavailable)</span>
+        </label>
+        <label class="control-pill">
+          <span>Language</span>
+          <select id="languageSelect" aria-label="Guidance language">
+            <option value="en-US" selected>English</option>
+            <option value="kn-IN">ಕನ್ನಡ (Kannada)</option>
+          </select>
+        </label>
+      </div>
+      <div class="setup-row">
+        <button id="reopenSetupBtn" class="btn btn-secondary" type="button">✏️ Change Nickname / Re-run Setup</button>
+      </div>
+    </section>
+
+    <!-- Live Status & Wake-Phrase Strip -->
+    <section class="status-strip" aria-label="System State and Connectivity">
+      <div class="status-chip">State: <strong id="appStateBadge">INITIALIZING</strong></div>
+      <div class="status-chip">Wake Name: <strong id="nicknameBadge">Not Set</strong></div>
+      <div class="status-chip">Speech Mode: <strong id="speechModeBadge">Checking...</strong></div>
+      <div class="status-chip">Network: <strong id="networkBadge">Checking...</strong></div>
+    </section>
+
     <!-- Giant One-Tap Activation for Blind / Hands-Free Voice-First Mode -->
-    <button id="handsFreeStartBtn" class="handsfree-hero" type="button" aria-pressed="false" aria-label="Tap once to start hands-free blind mode. Starts location and continuous interactive voice commands.">
+    <button id="handsFreeStartBtn" class="handsfree-hero" type="button" aria-pressed="false" aria-label="Tap to activate or pause hands-free voice listening">
       <span class="handsfree-icon" aria-hidden="true">🎙️</span>
       <span class="handsfree-copy">
-        <strong id="handsFreeTitle">Tap Anywhere Here Once for Hands-Free Blind Mode</strong>
-        <span id="handsFreeSubtitle">Turns on continuous voice conversation — say "Start live cam", "Take me to...", or "Is the traffic free?"</span>
+        <strong id="handsFreeTitle">Tap here to start hands-free voice mode</strong>
+        <span id="handsFreeSubtitle">Say your assistant's nickname before any command. Ordinary speech without the nickname is ignored.</span>
       </span>
-      <span id="handsFreePill" class="handsfree-pill">OFF</span>
+      <span id="handsFreePill" class="handsfree-pill">IDLE</span>
     </button>
 
-    <!-- Primary High-Contrast Guidance Banner (tap-to-talk) -->
+    <!-- Primary High-Contrast Guidance Banner -->
     <section id="main-guidance" class="guidance-banner state-safe" aria-live="assertive" aria-atomic="true">
       <div class="guidance-left">
         <div id="actionBadge" class="action-badge">READY</div>
         <div>
-          <div id="guidanceHeadline" class="guidance-headline">Tap anywhere once, then speak naturally</div>
-          <div id="guidanceSubline" class="guidance-subline">Interactive voice guide keeps answers short, calm, and one at a time</div>
-          <div id="voiceDialogueLine" class="voice-dialogue-line">Heard: —</div>
+          <div id="guidanceHeadline" class="guidance-headline">Waiting for camera</div>
+          <div id="guidanceSubline" class="guidance-subline">Short, prioritized guidance — immediate hazards always come first</div>
+          <div id="assistantReplyLine" class="voice-dialogue-line">Last spoken: —</div>
         </div>
       </div>
       <div class="guidance-actions">
-        <button id="voiceCmdBtn" class="btn btn-primary btn-lg" type="button" title="Speak a command (Shortcut: Space)">
+        <button id="voiceCmdBtn" class="btn btn-primary btn-lg" type="button" aria-label="Listen for one command. Shortcut Space">
           🎙️ Speak Command
         </button>
-        <button id="repeatBtn" class="btn btn-secondary btn-lg" type="button" title="Repeat last instruction (Shortcut: R)">
+        <button id="repeatBtn" class="btn btn-secondary btn-lg" type="button" aria-label="Repeat last instruction. Shortcut R">
           🔁 Repeat
+        </button>
+        <button id="stopSpeakingBtn" class="btn btn-secondary btn-lg" type="button" aria-label="Stop speaking immediately">
+          🔇 Stop Speech
         </button>
       </div>
     </section>
 
     <div class="grid-main">
-      <!-- Left Column: Layer 2 Local Obstacle Perception -->
-      <section class="card vision-card" aria-label="Local Obstacle Vision">
+      <!-- Left Column: Layer 2 Local Obstacle & Walkable-Space Vision -->
+      <section class="card vision-card" aria-label="Obstacle Detection and Walkable Space">
         <div class="card-header">
           <div>
-            <h2>Local Obstacle Vision</h2>
-            <p id="modelStatus" class="status-text">Loading local offline AI model...</p>
+            <h2>Local Obstacle &amp; Walkable-Path Vision</h2>
+            <p id="modelStatus" class="status-text">Loading local offline AI models...</p>
           </div>
           <div class="source-controls">
-            <button id="startCamBtn" class="btn btn-primary" type="button">📷 Live Camera</button>
+            <button id="startCamBtn" class="btn btn-primary" type="button">📷 Start Walking</button>
             <button id="stopCamBtn" class="btn btn-secondary" type="button" disabled>⏹ Stop</button>
-            <button id="previewToggleBtn" class="btn btn-secondary" type="button" aria-pressed="true" title="Hide camera feed while keeping AI detection active">
-              👁️ Preview: ON
-            </button>
-            <label class="btn btn-secondary file-btn">
-              📁 Photo / Video
-              <input id="mediaUploadInput" type="file" accept="image/*,video/*" hidden />
-            </label>
-            <button id="simToggleBtn" class="btn btn-accent" type="button">🧪 Demo Sim</button>
           </div>
+          <details class="more-options">
+            <summary>More options</summary>
+            <div class="source-controls">
+              <button id="previewToggleBtn" class="btn btn-secondary" type="button" aria-pressed="true" aria-label="Hide or show camera preview">
+                👁️ Preview: ON
+              </button>
+              <label class="btn btn-secondary file-btn">
+                📁 Photo / Video
+                <input id="mediaUploadInput" type="file" accept="image/*,video/*" hidden />
+              </label>
+              <button id="simToggleBtn" class="btn btn-accent" type="button">🧪 Demo Sim</button>
+            </div>
+          </details>
         </div>
 
         <div class="viewport-wrap">
           <video id="cameraVideo" playsinline muted autoplay hidden></video>
           <img id="uploadedImage" alt="Uploaded test scene" hidden />
-          <canvas id="overlayCanvas" width="640" height="480" aria-label="Obstacle detection and corridor overlay"></canvas>
+          <canvas id="overlayCanvas" width="480" height="360" aria-label="Obstacle and walkable-path overlay"></canvas>
           <div id="audioOnlyCover" class="audio-only-cover" hidden>
             <div class="sonar-wrap" aria-hidden="true">
               <div class="sonar-ring"></div>
               <div class="sonar-ring delay"></div>
               <div class="sonar-core">🔊</div>
             </div>
-            <strong>Audio-Only Navigation Active</strong>
-            <span>Camera preview is hidden — AI obstacle detection is still scanning in the background.</span>
+            <strong>Audio-Only Monitoring Active</strong>
+            <span>Camera preview is hidden. Local AI continues scanning in the background.</span>
           </div>
           <div id="viewportPlaceholder" class="viewport-placeholder">
-            <p>Say <strong>"Start live cam"</strong> or <strong>"Start simulation"</strong> (or tap <strong>Live Camera</strong>) to scan obstacles ahead.</p>
+            <p>Say <strong>"[Nickname], start walking"</strong> or tap <strong>Start Walking</strong> to monitor obstacles, walls, and clearer paths.</p>
           </div>
         </div>
 
         <!-- Corridor Clearance Bars (Left / Center / Right) -->
-        <div class="corridor-grid" aria-label="Safe Corridor Clearance Scores">
+        <div class="corridor-grid" aria-label="Path Clearance Estimate">
           <div class="corridor-box">
             <div class="corridor-label"><span>⬅ Left</span><strong id="leftScoreText">100%</strong></div>
             <div class="bar-track"><div id="leftScoreBar" class="bar-fill safe" style="width: 100%"></div></div>
@@ -129,56 +256,46 @@
           </div>
         </div>
 
-        <div class="toggles-row">
-          <label class="switch-label">
-            <input id="beepsToggle" type="checkbox" checked />
-            <span>Proximity Beeps &amp; Vibration</span>
-          </label>
-          <label class="switch-label">
-            <span>Sensitivity</span>
-            <input id="confSlider" type="range" min="0.25" max="0.75" step="0.05" value="0.45" />
-            <span id="confValue">0.45</span>
-          </label>
-        </div>
+        <div id="sceneSummaryLine" class="status-text" aria-live="polite">Scene: Waiting for camera or simulation.</div>
       </section>
 
-      <!-- Right Column: Layer 1 Interactive Voice Navigation -->
-      <section class="card nav-card" aria-label="Interactive Voice Walking Navigation">
+      <!-- Right Column: Layer 1 GPS & Direction Navigation -->
+      <section class="card nav-card" aria-label="GPS Destination Navigation">
         <div class="card-header">
           <div>
-            <h2>Voice Walking Navigation</h2>
-            <p id="gpsStatusText" class="status-text">GPS: Waiting for location</p>
+            <h2>GPS Destination Navigation</h2>
+            <p id="gpsStatusText" class="status-text">GPS: Waiting for permission or request</p>
           </div>
           <div class="gps-actions">
-            <button id="gpsBtn" class="btn btn-secondary" type="button">📍 Use GPS</button>
-            <button id="demoGpsBtn" class="btn btn-secondary" type="button" title="Use sample location if indoors without GPS">🏙️ Demo GPS</button>
+            <button id="gpsBtn" class="btn btn-secondary" type="button">📍 Locate me</button>
           </div>
         </div>
 
         <form id="routeForm" class="search-row">
-          <input id="destInput" type="text" placeholder="Destination (or say 'Take me to...')" aria-label="Destination search" />
+          <input id="destInput" type="text" placeholder="Destination (or say '[Nickname], navigate to...')" aria-label="Destination search" />
           <button class="btn btn-primary" type="submit">Go</button>
         </form>
 
-        <div class="quick-chips" aria-label="Voice command examples">
+        <div class="quick-chips" aria-label="Quick destination presets">
           <button class="chip" type="button" data-query="hospital">🏥 Hospital</button>
           <button class="chip" type="button" data-query="pharmacy">💊 Pharmacy</button>
           <button class="chip" type="button" data-query="bus stop">🚌 Bus Stop</button>
+          <button id="demoGpsBtn" class="chip chip-muted" type="button">📍 Demo location</button>
           <button id="clearRouteBtn" class="chip chip-muted" type="button">✖ Clear</button>
         </div>
 
         <div id="geocodeChoices" class="geocode-choices" hidden></div>
 
         <div class="minimap-wrap">
-          <canvas id="minimapCanvas" width="420" height="240" aria-label="OpenStreetMap walking route mini-map"></canvas>
-          <div class="osm-attr">Map data © OpenStreetMap contributors | Routing: OSRM</div>
+          <canvas id="minimapCanvas" width="420" height="220" aria-label="OpenStreetMap walking route mini-map"></canvas>
+          <div class="osm-attr">Map data © OpenStreetMap contributors | Routing: OSRM (Internet required for search &amp; routes)</div>
         </div>
 
         <div class="route-summary">
           <div id="routeTurnCard" class="route-turn-card">
-            <span class="turn-tag">DIRECTION &amp; PATH ALIGNMENT</span>
+            <span class="turn-tag">NAVIGATION STATUS</span>
             <strong id="nextTurnText">No active route</strong>
-            <span id="routeMetaText" class="route-meta">Say "Navigate" or "Take me to [place]", then ask "Am I going the right way?"</span>
+            <span id="routeMetaText" class="route-meta">Say "[Nickname], navigate to hospital" or ask "[Nickname], how far is my destination?"</span>
           </div>
           <div class="route-step-controls">
             <button id="prevStepBtn" class="btn btn-secondary" type="button" disabled>◀ Prev</button>
@@ -192,6 +309,7 @@
   <!-- Local vendor bundles served from node_modules -->
   <script src="/vendor/tfjs/tf.min.js"></script>
   <script src="/vendor/coco-ssd/coco-ssd.min.js"></script>
+  <script src="/vendor/ort/ort.min.js"></script>
   <script type="module" src="/js/app.js"></script>
 </body>
 </html>

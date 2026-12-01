@@ -1,6 +1,6 @@
-// Lightweight Pixel-Based Wall & Flat Barrier Detector
-// Supplements COCO-SSD (which has no 'wall' or 'door' class) by detecting
-// low-texture, vertically continuous surfaces blocking Left / Center / Right corridors.
+// Horizon-Based Wall & Floor-Line Distance Detector
+// Finds flat low-texture bands above the horizon (48% of height), scans downward
+// for the floor boundary (baseRow), and estimates distance via pinhole projection.
 
 export class WallDetector {
   constructor() {
@@ -11,93 +11,214 @@ export class WallDetector {
     this.offscreen.height = this.sampleH;
     this.offCtx = this.offscreen.getContext('2d', { willReadFrequently: true });
     this.zoneStreak = { Left: 0, Center: 0, Right: 0 };
+    this.smoothedDist = { Left: null, Center: null, Right: null };
+    this.potholeStreak = { Left: 0, Center: 0, Right: 0 };
+    this.potholeDist = { Left: null, Center: null, Right: null };
+    this.darkFrameStreak = 0;
+    this.viewBlocked = false;
   }
 
   reset() {
     this.zoneStreak = { Left: 0, Center: 0, Right: 0 };
+    this.smoothedDist = { Left: null, Center: null, Right: null };
+    this.potholeStreak = { Left: 0, Center: 0, Right: 0 };
+    this.potholeDist = { Left: null, Center: null, Right: null };
+    this.darkFrameStreak = 0;
+    this.viewBlocked = false;
   }
 
-  detect(sourceEl, frameWidth, frameHeight, existingDetections = []) {
+  detect(sourceEl, frameWidth, frameHeight, existingDetections = [], options = {}) {
     if (!sourceEl || !frameWidth || !frameHeight) return [];
+    const requiredStreak = options.singleFrame ? 1 : 4;
 
     this.offCtx.drawImage(sourceEl, 0, 0, this.sampleW, this.sampleH);
     const data = this.offCtx.getImageData(0, 0, this.sampleW, this.sampleH).data;
     const W = this.sampleW;
     const H = this.sampleH;
 
-    // Precompute luminance grid
+    // Precompute luminance grid and whole-frame mean luminance
     const lum = new Float32Array(W * H);
+    let totalLum = 0;
     for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
-      lum[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const v = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      lum[p] = v;
+      totalLum += v;
+    }
+
+    const frameMeanLum = totalLum / (W * H);
+    if (frameMeanLum < 18) {
+      this.darkFrameStreak += 1;
+      if (this.darkFrameStreak >= 6) {
+        this.viewBlocked = true;
+        this.zoneStreak = { Left: 0, Center: 0, Right: 0 };
+        return [];
+      }
+    } else {
+      this.darkFrameStreak = 0;
+      this.viewBlocked = false;
     }
 
     const zones = [
-      { name: 'Left', x0: 2, x1: 20, bbox: [0, frameHeight * 0.12, frameWidth * 0.33, frameHeight * 0.76] },
-      { name: 'Center', x0: 21, x1: 42, bbox: [frameWidth * 0.33, frameHeight * 0.12, frameWidth * 0.34, frameHeight * 0.76] },
-      { name: 'Right', x0: 43, x1: 61, bbox: [frameWidth * 0.67, frameHeight * 0.12, frameWidth * 0.33, frameHeight * 0.76] }
+      { name: 'Left', x0: 2, x1: 20, xMinNorm: 0.0, xMaxNorm: 0.34, bbox: [0, frameHeight * 0.12, frameWidth * 0.33, frameHeight * 0.76] },
+      { name: 'Center', x0: 21, x1: 42, xMinNorm: 0.34, xMaxNorm: 0.66, bbox: [frameWidth * 0.33, frameHeight * 0.12, frameWidth * 0.34, frameHeight * 0.76] },
+      { name: 'Right', x0: 43, x1: 61, xMinNorm: 0.66, xMaxNorm: 1.0, bbox: [frameWidth * 0.67, frameHeight * 0.12, frameWidth * 0.33, frameHeight * 0.76] }
     ];
 
-    const walls = [];
+    const seg = options.segCtx && options.segCtx.segmentationActive ? options.segCtx : null;
+    const hazards = [];
+
     for (const z of zones) {
-      // Skip if COCO-SSD already detected an object occupying this zone
-      const hasCocoInZone = existingDetections.some((d) => {
-        const cx = (d.bbox[0] + d.bbox[2] / 2) / Math.max(1, frameWidth);
-        if (z.name === 'Left') return cx < 0.34;
-        if (z.name === 'Right') return cx > 0.66;
-        return cx >= 0.34 && cx <= 0.66;
+      const zoneW = z.xMaxNorm - z.xMinNorm;
+      const hasObjectOverlap = existingDetections.some((d) => {
+        if (d.class === 'wall' || d.class === 'pothole') return false;
+        const dx0 = d.bbox[0] / Math.max(1, frameWidth);
+        const dx1 = (d.bbox[0] + d.bbox[2]) / Math.max(1, frameWidth);
+        const overlap = Math.max(0, Math.min(dx1, z.xMaxNorm) - Math.max(dx0, z.xMinNorm));
+        return overlap / Math.max(0.01, zoneW) >= 0.22;
       });
-      if (hasCocoInZone) {
+
+      const zSeg = seg && seg.zones ? seg.zones[z.name] : null;
+      const segSaysOpenSurface = zSeg && zSeg.wallRatio < 0.14 && zSeg.barrierRatio < 0.2 &&
+        (zSeg.walkableRatio >= 0.3 || zSeg.roadRatio >= 0.2);
+
+      // 1. Wall detection (suppressed if real obstacle overlaps or segmentation confirms open surface)
+      if (hasObjectOverlap || segSaysOpenSurface) {
         this.zoneStreak[z.name] = 0;
-        continue;
-      }
-
-      const stats = this.analyzeZone(lum, W, z.x0, z.x1, 7, 40);
-      const isOccludedDark = stats.meanLum < 16 && stats.meanEdge < 4.5;
-      const isFlatWall =
-        stats.meanEdge < 9.5 &&
-        stats.stdDev < 24 &&
-        stats.bandDiff < 20;
-
-      if (isOccludedDark || isFlatWall) {
-        this.zoneStreak[z.name] += 1;
+        this.smoothedDist[z.name] = null;
       } else {
-        this.zoneStreak[z.name] = Math.max(0, this.zoneStreak[z.name] - 1);
+        const res = this.analyzeZone(lum, W, H, z.x0, z.x1);
+        if (!res.isWall) {
+          this.zoneStreak[z.name] = Math.max(0, this.zoneStreak[z.name] - 1);
+          if (this.zoneStreak[z.name] === 0) {
+            this.smoothedDist[z.name] = null;
+          }
+        } else {
+          this.zoneStreak[z.name] += 1;
+          const prev = this.smoothedDist[z.name];
+          const emaDist = prev === null
+            ? res.rawDistanceMeters
+            : Number((0.7 * prev + 0.3 * res.rawDistanceMeters).toFixed(2));
+          this.smoothedDist[z.name] = emaDist;
+
+          if (this.zoneStreak[z.name] >= requiredStreak) {
+            hazards.push({
+              class: 'wall',
+              score: res.confidence,
+              bbox: z.bbox,
+              distanceHint: emaDist
+            });
+          }
+        }
       }
 
-      // Require 2 consecutive frames (or instant for single-image) via streak >= 1
-      if (this.zoneStreak[z.name] >= 2) {
-        const flatness = Math.max(0, Math.min(1, 1 - stats.meanEdge / 12));
-        const conf = Number((0.68 + flatness * 0.25).toFixed(2));
-        walls.push({
-          class: 'wall',
-          score: conf,
-          bbox: z.bbox
-        });
+      // 2. Ground pothole / depression detection in lower walking path
+      const potRes = !hasObjectOverlap
+        ? this.detectPotholeInZone(lum, W, H, z.x0, z.x1, frameWidth, frameHeight)
+        : null;
+      if (!potRes) {
+        this.potholeStreak[z.name] = Math.max(0, (this.potholeStreak[z.name] || 0) - 1);
+        if (this.potholeStreak[z.name] === 0) {
+          this.potholeDist[z.name] = null;
+        }
+      } else {
+        this.potholeStreak[z.name] = (this.potholeStreak[z.name] || 0) + 1;
+        const prevPot = this.potholeDist[z.name];
+        const potDist = prevPot === null
+          ? potRes.rawDistanceMeters
+          : Number((0.7 * prevPot + 0.3 * potRes.rawDistanceMeters).toFixed(2));
+        this.potholeDist[z.name] = potDist;
+
+        if (this.potholeStreak[z.name] >= requiredStreak) {
+          hazards.push({
+            class: 'pothole',
+            score: potRes.confidence,
+            bbox: potRes.bbox,
+            distanceHint: potDist
+          });
+        }
       }
     }
 
-    return walls;
+    return hazards;
   }
 
-  detectSingleImage(sourceEl, frameWidth, frameHeight, existingDetections = []) {
-    // Allow immediate single-frame wall detection for uploaded photos
-    const res = this.detect(sourceEl, frameWidth, frameHeight, existingDetections);
-    if (res.length > 0) return res;
-    return this.detect(sourceEl, frameWidth, frameHeight, existingDetections);
+  detectSingleImage(sourceEl, frameWidth, frameHeight, existingDetections = [], options = {}) {
+    return this.detect(sourceEl, frameWidth, frameHeight, existingDetections, { ...options, singleFrame: true });
   }
 
-  analyzeZone(lum, W, x0, x1, y0, y1) {
+  analyzeZone(lum, W, H, x0, x1) {
+    const horizonRow = Math.round(H * 0.48);
+    const upperStart = Math.round(H * 0.14);
+    const topEnd = Math.round(H * 0.2);
+
+    // Check flat, low-texture wall band above horizon (upperStart .. horizonRow)
+    const upperStats = this.computeBandStats(lum, W, x0, x1, upperStart, horizonRow);
+    if (upperStats.meanEdge > 9.5 || upperStats.stdDev > 24 || upperStats.meanLum > 220) {
+      return { isWall: false, rawDistanceMeters: 99, confidence: 0, baseRatio: 0.48 };
+    }
+
+    // Check top rows flatness for close-wall confirmation
+    const topStats = this.computeBandStats(lum, W, x0, x1, 2, topEnd);
+    const topIsFlat =
+      topStats.meanEdge <= 9.5 &&
+      topStats.stdDev <= 24 &&
+      Math.abs(topStats.meanLum - upperStats.meanLum) <= 22;
+
+    // 2. Scan downward from horizonRow to find the baseRow (floor line where brightness or texture shifts)
+    let baseRow = H;
+    let consecutiveChanged = 0;
+
+    for (let y = horizonRow + 1; y < H; y++) {
+      const rowStats = this.computeBandStats(lum, W, x0, x1, y, y);
+      const lumDiff = Math.abs(rowStats.meanLum - upperStats.meanLum);
+      const hasFloorLine = lumDiff > 16 || rowStats.meanEdge > 11.0;
+
+      if (hasFloorLine) {
+        consecutiveChanged += 1;
+        if (consecutiveChanged >= 2 || y >= H - 1) {
+          baseRow = y - (consecutiveChanged - 1);
+          break;
+        }
+      } else {
+        consecutiveChanged = 0;
+      }
+    }
+
+    // 3. Distance estimation
+    let rawDistanceMeters;
+    const baseRatio = baseRow / H;
+    if (baseRow >= H - 1) {
+      // Flat area reaches bottom of frame
+      rawDistanceMeters = topIsFlat ? 1.0 : 1.8;
+    } else {
+      const denom = Math.max(0.04, baseRatio - 0.48);
+      rawDistanceMeters = (1.3 * 0.96) / denom;
+    }
+
+    rawDistanceMeters = Number(Math.max(0.5, Math.min(12.0, rawDistanceMeters)).toFixed(2));
+    const flatness = Math.max(0, Math.min(1, 1 - upperStats.meanEdge / 12));
+    const confidence = Number((0.68 + flatness * 0.25).toFixed(2));
+
+    return {
+      isWall: true,
+      rawDistanceMeters,
+      confidence,
+      baseRow,
+      baseRatio: Number(baseRatio.toFixed(2)),
+      topIsFlat
+    };
+  }
+
+  computeBandStats(lum, W, x0, x1, y0, y1) {
     let sum = 0;
     let sumSq = 0;
     let edgeSum = 0;
     let count = 0;
-    let upperSum = 0;
-    let upperCount = 0;
-    let lowerSum = 0;
-    let lowerCount = 0;
 
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
+    const maxY = Math.min(this.sampleH - 2, y1);
+    const maxX = Math.min(W - 2, x1);
+    for (let y = Math.max(0, y0); y <= maxY; y++) {
+      for (let x = Math.max(0, x0); x <= maxX; x++) {
         const idx = y * W + x;
         const v = lum[idx];
         sum += v;
@@ -107,25 +228,69 @@ export class WallDetector {
         const gx = Math.abs(v - lum[idx + 1]);
         const gy = Math.abs(v - lum[idx + W]);
         edgeSum += (gx + gy) * 0.5;
-
-        if (y <= y0 + 10) {
-          upperSum += v;
-          upperCount += 1;
-        } else if (y >= y1 - 10) {
-          lowerSum += v;
-          lowerCount += 1;
-        }
       }
     }
 
     const meanLum = sum / Math.max(1, count);
     const variance = Math.max(0, sumSq / Math.max(1, count) - meanLum * meanLum);
-    const stdDev = Math.sqrt(variance);
-    const meanEdge = edgeSum / Math.max(1, count);
-    const upperMean = upperSum / Math.max(1, upperCount);
-    const lowerMean = lowerSum / Math.max(1, lowerCount);
-    const bandDiff = Math.abs(upperMean - lowerMean);
+    return {
+      meanLum,
+      stdDev: Math.sqrt(variance),
+      meanEdge: edgeSum / Math.max(1, count)
+    };
+  }
 
-    return { meanLum, stdDev, meanEdge, bandDiff };
+  detectPotholeInZone(lum, W, H, x0, x1, frameWidth, frameHeight) {
+    const yMin = Math.round(H * 0.56);
+    const yMax = Math.round(H * 0.90);
+    const candidates = [
+      { pw: 6, ph: 3 },
+      { pw: 9, ph: 4 }
+    ];
+
+    let best = null;
+    for (const { pw, ph } of candidates) {
+      for (let py = yMin; py + ph + 2 <= yMax; py += 2) {
+        for (let px = x0 + 2; px + pw + 2 <= x1; px += 2) {
+          const inner = this.computeBandStats(lum, W, px, px + pw - 1, py, py + ph - 1);
+          const topRing = this.computeBandStats(lum, W, px, px + pw - 1, py - 2, py - 1);
+          const botRing = this.computeBandStats(lum, W, px, px + pw - 1, py + ph, py + ph + 1);
+          const leftRing = this.computeBandStats(lum, W, px - 2, px - 1, py, py + ph - 1);
+          const rightRing = this.computeBandStats(lum, W, px + pw, px + pw + 1, py, py + ph - 1);
+
+          const cTop = topRing.meanLum - inner.meanLum;
+          const cBot = botRing.meanLum - inner.meanLum;
+          const cLeft = leftRing.meanLum - inner.meanLum;
+          const cRight = rightRing.meanLum - inner.meanLum;
+          const avgRing = (topRing.meanLum + botRing.meanLum + leftRing.meanLum + rightRing.meanLum) / 4;
+          const contrast = avgRing - inner.meanLum;
+
+          if (cTop < 22 || cBot < 20 || cLeft < 18 || cRight < 18 || contrast < 26) continue;
+          if (inner.meanEdge < 4.5 && topRing.meanEdge < 4.0) continue; // Ignore completely noiseless flat UI/box graphics
+
+          const score = contrast + inner.meanEdge * 0.6;
+          if (!best || score > best.score) {
+            best = { px, py, pw, ph, score, contrast };
+          }
+        }
+      }
+    }
+
+    if (!best) return null;
+    const baseRatio = (best.py + best.ph) / H;
+    const rawDistanceMeters = Number(
+      Math.max(0.6, Math.min(5.0, 0.55 / Math.max(0.08, baseRatio - 0.44))).toFixed(2)
+    );
+    const confidence = Number(Math.min(0.88, 0.56 + best.contrast / 120).toFixed(2));
+    return {
+      bbox: [
+        (best.px / W) * frameWidth,
+        (best.py / H) * frameHeight,
+        (best.pw / W) * frameWidth,
+        (best.ph / H) * frameHeight
+      ],
+      rawDistanceMeters,
+      confidence
+    };
   }
 }

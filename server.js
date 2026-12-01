@@ -14,15 +14,17 @@ const ROOT_DIR = __dirname;
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const LOGS_DIR = path.join(ROOT_DIR, 'logs');
 const LOCAL_MODEL_DIR = path.join(PUBLIC_DIR, 'models', 'lite_mobilenet_v2');
+const LOCAL_SEG_DIR = path.join(PUBLIC_DIR, 'models', 'segformer_ade20k');
 
 fs.mkdirSync(LOGS_DIR, { recursive: true });
 
 app.use(express.json({ limit: '2mb' }));
 app.use(express.static(PUBLIC_DIR));
 
-// Serve browser-ready TFJS & COCO-SSD bundles from node_modules so no CDN is required
+// Serve browser-ready TFJS, COCO-SSD, and ONNX Runtime Web bundles from node_modules
 app.use('/vendor/tfjs', express.static(path.join(ROOT_DIR, 'node_modules', '@tensorflow', 'tfjs', 'dist')));
 app.use('/vendor/coco-ssd', express.static(path.join(ROOT_DIR, 'node_modules', '@tensorflow-models', 'coco-ssd', 'dist')));
+app.use('/vendor/ort', express.static(path.join(ROOT_DIR, 'node_modules', 'onnxruntime-web', 'dist')));
 
 let lastNominatimRequestMs = 0;
 
@@ -65,15 +67,18 @@ function getLanIps() {
   return ips;
 }
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', (req, res) => {
   const hasLocalModel = fs.existsSync(path.join(LOCAL_MODEL_DIR, 'model.json'));
+  const hasSegmentationModel = fs.existsSync(path.join(LOCAL_SEG_DIR, 'model_quantized.onnx'));
   res.json({
     ok: true,
-    https: USE_HTTPS,
+    https: Boolean(req.secure),
     hasLocalModel,
     localModelUrl: hasLocalModel ? '/models/lite_mobilenet_v2/model.json' : null,
+    hasSegmentationModel,
+    segmentationModelUrl: hasSegmentationModel ? '/models/segformer_ade20k/model_quantized.onnx' : null,
     lanIps: getLanIps(),
-    port: USE_HTTPS ? HTTPS_PORT : PORT
+    port: req.socket?.localPort || (req.secure ? HTTPS_PORT : PORT)
   });
 });
 
@@ -132,6 +137,46 @@ app.get('/api/geocode', async (req, res) => {
   }
 });
 
+function humanizeManeuver(step) {
+  const m = step.maneuver || {};
+  const modifier = m.modifier ? m.modifier.replace(/\s+/g, ' ').trim() : '';
+  const type = (m.type || 'continue').toLowerCase();
+  const roadName = (step.name || '').trim();
+  const ontoRoad = roadName ? ` onto ${roadName}` : '';
+  const alongRoad = roadName ? ` along ${roadName}` : '';
+  const dist = Math.round(step.distance || 0);
+
+  if (type === 'arrive') {
+    return 'You have arrived at your destination';
+  }
+  if (type === 'depart') {
+    const dir = modifier || 'forward';
+    return `Head ${dir}${ontoRoad}`.trim();
+  }
+  if (type === 'end of road') {
+    const dir = modifier ? `turn ${modifier}` : 'turn';
+    return `At the end of the road, ${dir}${ontoRoad}`.trim();
+  }
+  if (type === 'new name') {
+    const dir = modifier || 'straight';
+    const distTail = dist > 0 ? `, then walk ${dist} meters` : '';
+    return `Continue ${dir}${alongRoad}${distTail}`.trim();
+  }
+  if (type === 'fork') {
+    const dir = modifier || 'straight';
+    return `At the fork, keep ${dir}${ontoRoad}`.trim();
+  }
+  if (type === 'roundabout' || type === 'rotary') {
+    return `Take the roundabout${ontoRoad}`.trim();
+  }
+  if (type === 'turn') {
+    const dir = modifier ? ` ${modifier}` : '';
+    return `Turn${dir}${ontoRoad}`.trim();
+  }
+  const modPart = modifier ? ` ${modifier}` : '';
+  return `Continue${modPart}${ontoRoad}`.trim();
+}
+
 // OSRM foot routing proxy with automatic straight-line offline fallback
 app.get('/api/route', async (req, res) => {
   const fromLat = Number(req.query.fromLat);
@@ -163,16 +208,8 @@ app.get('/api/route', async (req, res) => {
     for (const leg of route.legs || []) {
       for (const step of leg.steps || []) {
         const m = step.maneuver || {};
-        const modifier = m.modifier ? ` ${m.modifier}` : '';
-        const type = m.type || 'continue';
-        const road = step.name ? ` onto ${step.name}` : '';
-        let instruction = `${type}${modifier}${road}`.trim();
-        if (type === 'depart') instruction = `Head${modifier || ' forward'}${road}`;
-        if (type === 'turn') instruction = `Turn${modifier}${road}`;
-        if (type === 'arrive') instruction = 'You have arrived at your destination';
-
         steps.push({
-          instruction,
+          instruction: humanizeManeuver(step),
           distanceMeters: Math.round(step.distance || 0),
           durationSeconds: Math.round(step.duration || 0),
           location: m.location ? { lon: m.location[0], lat: m.location[1] } : null
@@ -252,48 +289,54 @@ function listenWithFallback(createFn, initialPort, maxAttempts = 10, onListening
   tryPort(initialPort);
 }
 
+function buildSelfSignedCreds() {
+  const selfsigned = require('selfsigned');
+  const attrs = [{ name: 'commonName', value: 'SmartGuide-AI' }];
+  const altNames = [
+    { type: 2, value: 'localhost' },
+    { type: 7, ip: '127.0.0.1' },
+    ...getLanIps().map((ip) => ({ type: 7, ip }))
+  ];
+  return selfsigned.generate(attrs, {
+    days: 30,
+    keySize: 2048,
+    algorithm: 'sha256',
+    extensions: [
+      { name: 'basicConstraints', cA: false },
+      { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+      { name: 'subjectAltName', altNames }
+    ]
+  });
+}
+
 function startServer() {
-  if (USE_HTTPS) {
-    const selfsigned = require('selfsigned');
-    const attrs = [{ name: 'commonName', value: 'SmartGuide-AI' }];
-    const altNames = [
-      { type: 2, value: 'localhost' },
-      { type: 7, ip: '127.0.0.1' },
-      ...getLanIps().map((ip) => ({ type: 7, ip }))
-    ];
-    const pems = selfsigned.generate(attrs, {
-      days: 30,
-      keySize: 2048,
-      algorithm: 'sha256',
-      extensions: [
-        { name: 'basicConstraints', cA: false },
-        { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
-        { name: 'subjectAltName', altNames }
-      ]
-    });
+  // Always start HTTPS on 3443 (unless --http-only) so phones on the same Wi-Fi/hotspot work too
+  if (!process.argv.includes('--http-only')) {
+    const pems = buildSelfSignedCreds();
     listenWithFallback(
       () => https.createServer({ key: pems.private, cert: pems.cert }, app),
       HTTPS_PORT,
       10,
       (boundPort) => {
-        console.log(`SmartGuide AI (HTTPS) running:`);
+        console.log(`SmartGuide AI (HTTPS for Phone):`);
         console.log(`  Local: https://localhost:${boundPort}`);
         for (const ip of getLanIps()) {
-          console.log(`  Phone (same Wi-Fi): https://${ip}:${boundPort}`);
+          console.log(`  Phone (same Wi-Fi/hotspot): https://${ip}:${boundPort}`);
         }
       }
     );
-    return;
   }
 
-  listenWithFallback(
-    () => http.createServer(app),
-    PORT,
-    10,
-    (boundPort) => {
-      console.log(`SmartGuide AI running at http://localhost:${boundPort}`);
-    }
-  );
+  if (!USE_HTTPS) {
+    listenWithFallback(
+      () => http.createServer(app),
+      PORT,
+      10,
+      (boundPort) => {
+        console.log(`SmartGuide AI (HTTP for Laptop/Tunnel): http://localhost:${boundPort}`);
+      }
+    );
+  }
 }
 
 startServer();
