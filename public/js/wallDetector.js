@@ -29,7 +29,7 @@ export class WallDetector {
 
   detect(sourceEl, frameWidth, frameHeight, existingDetections = [], options = {}) {
     if (!sourceEl || !frameWidth || !frameHeight) return [];
-    const requiredStreak = options.singleFrame ? 1 : 4;
+    const requiredStreak = options.singleFrame ? 1 : 5;
 
     this.offCtx.drawImage(sourceEl, 0, 0, this.sampleW, this.sampleH);
     const data = this.offCtx.getImageData(0, 0, this.sampleW, this.sampleH).data;
@@ -69,17 +69,23 @@ export class WallDetector {
 
     for (const z of zones) {
       const zoneW = z.xMaxNorm - z.xMinNorm;
+      const WALL_MOUNTED_OR_SMALL = new Set([
+        'clock', 'painting', 'poster', 'board', 'lamp', 'fan', 'mirror',
+        'bottle', 'cup', 'wine glass', 'fork', 'knife', 'spoon', 'bowl',
+        'plate', 'book', 'cell phone', 'mouse', 'remote', 'keyboard', 'vase'
+      ]);
       const hasObjectOverlap = existingDetections.some((d) => {
-        if (d.class === 'wall' || d.class === 'pothole') return false;
+        if (d.class === 'wall' || d.class === 'pothole' || WALL_MOUNTED_OR_SMALL.has(d.class)) return false;
         const dx0 = d.bbox[0] / Math.max(1, frameWidth);
         const dx1 = (d.bbox[0] + d.bbox[2]) / Math.max(1, frameWidth);
         const overlap = Math.max(0, Math.min(dx1, z.xMaxNorm) - Math.max(dx0, z.xMinNorm));
-        return overlap / Math.max(0.01, zoneW) >= 0.22;
+        return overlap / Math.max(0.01, zoneW) >= 0.28;
       });
 
       const zSeg = seg && seg.zones ? seg.zones[z.name] : null;
-      const segSaysOpenSurface = zSeg && zSeg.wallRatio < 0.14 && zSeg.barrierRatio < 0.2 &&
-        (zSeg.walkableRatio >= 0.3 || zSeg.roadRatio >= 0.2);
+      const segSaysOpenSurface = zSeg && zSeg.wallRatio < 0.18 && zSeg.barrierRatio < 0.25 &&
+        (zSeg.walkableRatio >= 0.22 || zSeg.doorRatio >= 0.12 || zSeg.roadRatio >= 0.2);
+      const segConfirmsWall = zSeg && (zSeg.wallRatio >= 0.48 || zSeg.barrierRatio >= 0.62);
 
       // 1. Wall detection (suppressed if real obstacle overlaps or segmentation confirms open surface)
       if (hasObjectOverlap || segSaysOpenSurface) {
@@ -87,35 +93,59 @@ export class WallDetector {
         this.smoothedDist[z.name] = null;
       } else {
         const res = this.analyzeZone(lum, W, H, z.x0, z.x1);
-        if (!res.isWall) {
+        const segConfirmedFallback = !res.isWall && segConfirmsWall;
+        if (!res.isWall && !segConfirmedFallback) {
           this.zoneStreak[z.name] = Math.max(0, this.zoneStreak[z.name] - 1);
           if (this.zoneStreak[z.name] === 0) {
             this.smoothedDist[z.name] = null;
           }
         } else {
-          this.zoneStreak[z.name] += 1;
-          const prev = this.smoothedDist[z.name];
-          const emaDist = prev === null
-            ? res.rawDistanceMeters
-            : Number((0.7 * prev + 0.3 * res.rawDistanceMeters).toFixed(2));
-          this.smoothedDist[z.name] = emaDist;
+          let rawDist = res.rawDistanceMeters;
+          let wallBbox = z.bbox;
+          let score = res.confidence;
 
-          if (this.zoneStreak[z.name] >= requiredStreak) {
-            hazards.push({
-              class: 'wall',
-              score: res.confidence,
-              bbox: z.bbox,
-              distanceHint: emaDist
-            });
+          if (segConfirmedFallback) {
+            // Textured/patterned wall confirmed by SegFormer: estimate distance from bottom of wall mask
+            const nb = zSeg.wallNormBbox;
+            const baseRatio = nb ? Math.min(0.98, nb[1] + nb[3]) : 0.72;
+            rawDist = baseRatio >= 0.92
+              ? 1.1
+              : Number(Math.max(0.6, Math.min(8.0, (1.3 * 0.96) / Math.max(0.06, baseRatio - 0.48))).toFixed(2));
+            if (nb) {
+              wallBbox = [nb[0] * frameWidth, nb[1] * frameHeight, nb[2] * frameWidth, nb[3] * frameHeight];
+            }
+            score = Number(Math.min(0.9, 0.58 + (zSeg.wallRatio || zSeg.barrierRatio) * 0.35).toFixed(2));
+          }
+
+          if (rawDist > 2.6) {
+            // Far background walls are not immediate walking hazards
+            this.zoneStreak[z.name] = Math.max(0, this.zoneStreak[z.name] - 1);
+          } else {
+            this.zoneStreak[z.name] += 1;
+            const prev = this.smoothedDist[z.name];
+            const emaDist = prev === null
+              ? rawDist
+              : Number((0.7 * prev + 0.3 * rawDist).toFixed(2));
+            this.smoothedDist[z.name] = emaDist;
+
+            if (this.zoneStreak[z.name] >= requiredStreak && emaDist <= 2.4) {
+              hazards.push({
+                class: 'wall',
+                score,
+                bbox: wallBbox,
+                distanceHint: emaDist
+              });
+            }
           }
         }
       }
 
-      // 2. Ground pothole / depression detection in lower walking path
-      const potRes = !hasObjectOverlap
+      // 2. Ground pothole / depression detection in lower walking path (outdoors/mixed only)
+      const isIndoorScene = seg && seg.sceneEnvironment === 'indoor';
+      const potRes = (!hasObjectOverlap && !isIndoorScene)
         ? this.detectPotholeInZone(lum, W, H, z.x0, z.x1, frameWidth, frameHeight)
         : null;
-      if (!potRes) {
+      if (!potRes || potRes.rawDistanceMeters > 2.8) {
         this.potholeStreak[z.name] = Math.max(0, (this.potholeStreak[z.name] || 0) - 1);
         if (this.potholeStreak[z.name] === 0) {
           this.potholeDist[z.name] = null;

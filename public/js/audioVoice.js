@@ -1,4 +1,4 @@
-// Privacy-First Voice Input, Single-Queue Priority TTS, Web Audio Earcons & Mobile Haptics
+// Privacy-First Voice Input, Single-Queue Priority TTS, Per-Channel Cooldowns & Mobile Haptics
 import { extractWakeCommand, checkLocalSpeechSupport } from './wakeWord.js';
 
 export const PRIORITY = {
@@ -63,19 +63,32 @@ export class AudioVoiceManager {
     this._currentPriority = 0;
     this._waitingMsg = null;
     this._gapTimer = null;
+    this._utterWatchdog = null;
     this.isSpeaking = false;
 
     this.lastSpokenText = '';
     this.lastSpokenAt = 0;
+    this._lastSpokenByChannel = new Map();
     this.lastBeepAt = 0;
 
     this.audioCtx = null;
     this.recognition = null;
     this.isListening = false;
+    this._sessionToken = 0;
+    this._pendingStartOpts = null;
+    this.armedUntilMs = 0;
     this._restartTimer = null;
     this._pausedForSpeech = false;
     this._consecutiveErrors = 0;
     this._speechUnlocked = false;
+  }
+
+  armFollowUp(durationMs = 15000) {
+    this.armedUntilMs = Math.max(this.armedUntilMs, Date.now() + durationMs);
+  }
+
+  isArmed() {
+    return Date.now() <= this.armedUntilMs;
   }
 
   configure({ nickname, language, speechEnabled, soundCuesEnabled, vibrationEnabled, allowOnlineSpeech, speechRate }) {
@@ -172,14 +185,11 @@ export class AudioVoiceManager {
   playEarcon(kind) {
     if (!this.soundCuesEnabled) return;
     if (kind === 'start') {
-      // Rising two-note chime
       this.playTone(520, 0.09, 'sine', 0.05, 0);
       this.playTone(780, 0.11, 'sine', 0.05, 0.09);
     } else if (kind === 'understood') {
-      // Single clean blip
       this.playTone(680, 0.08, 'sine', 0.045, 0);
     } else if (kind === 'error') {
-      // Falling tone
       this.playTone(460, 0.09, 'triangle', 0.045, 0);
       this.playTone(300, 0.12, 'triangle', 0.045, 0.09);
     }
@@ -187,20 +197,20 @@ export class AudioVoiceManager {
 
   playFeedback(urgency = 'low') {
     const now = performance.now();
-    const minGap = urgency === 'emergency' ? 900 : urgency === 'moderate' ? 2000 : 3500;
+    const minGap = urgency === 'emergency' ? 1400 : urgency === 'moderate' ? 3000 : 4500;
     if (now - this.lastBeepAt < minGap) return;
     this.lastBeepAt = now;
 
     if (this.vibrationEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      if (urgency === 'emergency') navigator.vibrate([160, 70, 160]);
-      else if (urgency === 'moderate') navigator.vibrate(75);
+      if (urgency === 'emergency') navigator.vibrate([150, 70, 150]);
+      else if (urgency === 'moderate') navigator.vibrate(70);
       else if (urgency === 'low') navigator.vibrate(25);
     }
 
     if (urgency === 'emergency') {
-      this.playTone(840, 0.12, 'triangle', 0.065, 0);
+      this.playTone(840, 0.12, 'triangle', 0.06, 0);
     } else if (urgency === 'moderate') {
-      this.playTone(560, 0.1, 'sine', 0.038, 0);
+      this.playTone(560, 0.09, 'sine', 0.035, 0);
     }
   }
 
@@ -222,7 +232,9 @@ export class AudioVoiceManager {
    */
   silence() {
     clearTimeout(this._gapTimer);
+    clearTimeout(this._utterWatchdog);
     this._gapTimer = null;
+    this._utterWatchdog = null;
     this._waitingMsg = null;
     this._currentUtter = null;
     this._currentPriority = 0;
@@ -244,22 +256,24 @@ export class AudioVoiceManager {
   }
 
   /**
-   * Single-slot priority speech queue:
+   * Single-slot priority speech queue with per-channel cooldowns:
    * - Never cuts off a sentence midway, EXCEPT a new 'emergency' interrupts a non-emergency sentence.
-   * - Keeps at most 1 waiting high/emergency message (replaces older waiting message; dropped if >4s old).
+   * - Keeps at most 1 waiting high/emergency message (replaces older waiting message; dropped if >5s old).
    * - Drops 'normal' priority messages while speaking.
-   * - `force` skips repeat/interval filters only; never interrupts current speech.
+   * - Per-channel cooldown prevents obstacle cautions from starving navigation turns and vice versa.
    */
-  speak(text, { priority = 'normal', minIntervalMs = 4500, force = false, onDone = null } = {}) {
+  speak(text, { priority = 'normal', channel = 'default', minIntervalMs = 4500, force = false, onDone = null } = {}) {
     if (!text) return false;
     const now = Date.now();
     const perfNow = performance.now();
     const prio = priorityRank(priority);
     const sameText = text === this.lastSpokenText;
+    const hasChannelHistory = this._lastSpokenByChannel.has(channel);
+    const channelLastAt = hasChannelHistory ? this._lastSpokenByChannel.get(channel) : -Infinity;
 
     if (!force) {
-      if (sameText && perfNow - this.lastSpokenAt < minIntervalMs) return false;
-      if (prio < 3 && perfNow - this.lastSpokenAt < minIntervalMs) return false;
+      if (sameText && this.lastSpokenAt > 0 && perfNow - this.lastSpokenAt < minIntervalMs) return false;
+      if (prio < 3 && hasChannelHistory && perfNow - channelLastAt < minIntervalMs) return false;
     }
 
     const busySpeaking =
@@ -271,15 +285,17 @@ export class AudioVoiceManager {
       // Only a new emergency warning may interrupt a non-emergency utterance
       if (prio === 3 && this._currentPriority < 3) {
         clearTimeout(this._gapTimer);
+        clearTimeout(this._utterWatchdog);
         this._gapTimer = null;
+        this._utterWatchdog = null;
         this._waitingMsg = null;
-        this._currentUtter = null; // Ignore onend/onerror from interrupted utterance
+        this._currentUtter = null;
         this.isSpeaking = false;
         this._currentPriority = 0;
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.cancel();
         }
-        return this._dispatchUtterance({ text, prio, onDone, nowMs: perfNow });
+        return this._dispatchUtterance({ text, prio, channel, onDone, nowMs: perfNow });
       }
 
       // Drop low-priority background guidance while busy
@@ -289,17 +305,18 @@ export class AudioVoiceManager {
 
       // Replace waiting slot if new message is at least as important as current waiting slot
       if (!this._waitingMsg || prio >= this._waitingMsg.priority) {
-        this._waitingMsg = { text, priority: prio, createdAt: now, onDone };
+        this._waitingMsg = { text, priority: prio, channel, createdAt: now, onDone };
       }
       return true;
     }
 
-    return this._dispatchUtterance({ text, prio, onDone, nowMs: perfNow });
+    return this._dispatchUtterance({ text, prio, channel, onDone, nowMs: perfNow });
   }
 
-  _dispatchUtterance({ text, prio, onDone, nowMs }) {
+  _dispatchUtterance({ text, prio, channel = 'default', onDone, nowMs }) {
     this.lastSpokenText = text;
     this.lastSpokenAt = nowMs;
+    this._lastSpokenByChannel.set(channel, nowMs);
     this.onSpeechStatus(text);
 
     const hasSynth = typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
@@ -329,8 +346,9 @@ export class AudioVoiceManager {
     this.isSpeaking = true;
 
     const finish = () => {
-      // Ignore events from an utterance that was already cut off
       if (this._currentUtter !== utter) return;
+      clearTimeout(this._utterWatchdog);
+      this._utterWatchdog = null;
       this._currentUtter = null;
       this.isSpeaking = false;
       this._currentPriority = 0;
@@ -338,37 +356,51 @@ export class AudioVoiceManager {
 
       if (onDone) onDone();
 
-      // Check waiting queue (drop if older than 4 seconds)
       const waiting = this._waitingMsg;
       this._waitingMsg = null;
-      if (waiting && Date.now() - waiting.createdAt <= 4000) {
+      if (waiting && Date.now() - waiting.createdAt <= 5000) {
         this._gapTimer = setTimeout(() => {
           this._gapTimer = null;
           this._dispatchUtterance({
             text: waiting.text,
             prio: waiting.priority,
+            channel: waiting.channel,
             onDone: waiting.onDone,
             nowMs: performance.now()
           });
-        }, 450);
+        }, 420);
         return;
       }
 
-      this.scheduleResumeListening(400);
+      this.scheduleResumeListening(380);
     };
 
     utter.onend = finish;
     utter.onerror = finish;
+    // Safety watchdog in case browser speechSynthesis drops onend
+    const watchdogMs = Math.max(4500, Math.round((text.length * 110) / this.speechRate) + 2500);
+    clearTimeout(this._utterWatchdog);
+    this._utterWatchdog = setTimeout(() => {
+      if (this._currentUtter === utter) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch (_e) {
+          // Ignore
+        }
+        finish();
+      }
+    }, watchdogMs);
+
     window.speechSynthesis.speak(utter);
     return true;
   }
 
   repeatLast() {
     if (this.lastSpokenText) {
-      this.speak(this.lastSpokenText, { priority: 'high', force: true });
+      this.speak(this.lastSpokenText, { priority: 'high', channel: 'response', force: true });
     } else {
       const msg = this.language === 'kn-IN' ? 'ಇನ್ನೂ ಯಾವುದೇ ಸೂಚನೆ ಇಲ್ಲ.' : 'No guidance spoken yet.';
-      this.speak(msg, { priority: 'high', force: true });
+      this.speak(msg, { priority: 'high', channel: 'response', force: true });
     }
   }
 
@@ -395,6 +427,7 @@ export class AudioVoiceManager {
       if (!quiet) {
         this.speak('Privacy mode is active. Turn off privacy mode to use voice commands.', {
           priority: 'high',
+          channel: 'status',
           force: true
         });
       }
@@ -407,7 +440,7 @@ export class AudioVoiceManager {
     if (!SpeechRec) {
       if (!quiet) {
         this.onSpeechError('unsupported');
-        this.speak('Voice recognition is not supported in this browser.', { priority: 'high', force: true });
+        this.speak('Voice recognition is not supported in this browser.', { priority: 'high', channel: 'status', force: true });
       }
       return false;
     }
@@ -418,14 +451,19 @@ export class AudioVoiceManager {
         this.onSpeechError('online-consent-required');
         this.speak(
           'On-device voice recognition is unavailable. Enable online speech in setup or use screen controls.',
-          { priority: 'high', force: true }
+          { priority: 'high', channel: 'status', force: true }
         );
       }
       return false;
     }
 
     if (this.isListening && this.recognition) {
-      if (!quiet && !singleTurn) {
+      if (singleTurn) {
+        this._pendingStartOpts = { quiet, singleTurn, playChime };
+        this.stopVoiceRecognition();
+        return true;
+      }
+      if (!quiet) {
         this.handsFreeEnabled = false;
         this.stopVoiceRecognition();
       }
@@ -433,20 +471,27 @@ export class AudioVoiceManager {
     }
 
     if (this.isSpeaking || this._gapTimer) {
-      this.scheduleResumeListening(400);
+      if (singleTurn) {
+        this._pendingStartOpts = { quiet, singleTurn, playChime };
+      } else {
+        this.scheduleResumeListening(400);
+      }
       return false;
     }
 
-    this.recognition = new SpeechRec();
-    this.recognition.lang = this.language;
-    this.recognition.interimResults = false;
-    this.recognition.maxAlternatives = 5;
-    this.recognition.continuous = false;
-    if (cap.localSupported && 'processLocally' in this.recognition) {
-      this.recognition.processLocally = true;
+    const token = ++this._sessionToken;
+    const rec = new SpeechRec();
+    this.recognition = rec;
+    rec.lang = this.language;
+    rec.interimResults = false;
+    rec.maxAlternatives = 5;
+    rec.continuous = false;
+    if (cap.localSupported && 'processLocally' in rec) {
+      rec.processLocally = true;
     }
 
-    this.recognition.onstart = () => {
+    rec.onstart = () => {
+      if (token !== this._sessionToken) return;
       this.isListening = true;
       this.onListeningChange(true);
       if (playChime) this.playEarcon('start');
@@ -455,7 +500,8 @@ export class AudioVoiceManager {
     let gotResult = false;
     let lastError = null;
 
-    this.recognition.onresult = (event) => {
+    rec.onresult = (event) => {
+      if (token !== this._sessionToken) return;
       gotResult = true;
       this._consecutiveErrors = 0;
       const resultList = event.results[0];
@@ -473,7 +519,6 @@ export class AudioVoiceManager {
         return;
       }
 
-      // Collect all wake-matched command strings across alternatives
       const extractedCommands = [];
       for (const alt of alternatives) {
         const gate = extractWakeCommand(alt, this.nickname);
@@ -482,22 +527,32 @@ export class AudioVoiceManager {
         }
       }
 
+      // Direct push-to-talk (Speak Command / Space) or armed follow-up window accepts commands without repeating nickname
       if (extractedCommands.length === 0) {
-        this.onWakeRejected();
+        if (singleTurn || this.isArmed() || !this.nickname) {
+          this.armedUntilMs = 0;
+          this.onWakeDetected(this.nickname);
+          this.onCommand(alternatives);
+          return;
+        }
+        this.onWakeRejected(alternatives[0]);
         return;
       }
 
+      this.armedUntilMs = 0;
       this.onWakeDetected(this.nickname);
       if (extractedCommands.every((c) => !c)) {
         this.playEarcon('understood');
-        this.speak('Yes, I am listening.', { priority: 'high', force: true });
+        this.armFollowUp(15000);
+        this.speak('Yes, I am listening.', { priority: 'high', channel: 'response', force: true });
         return;
       }
 
       this.onCommand(extractedCommands.filter(Boolean));
     };
 
-    this.recognition.onerror = (event) => {
+    rec.onerror = (event) => {
+      if (token !== this._sessionToken) return;
       const code = event.error;
       lastError = code;
       if (code === 'not-allowed' || code === 'service-not-allowed') {
@@ -512,6 +567,7 @@ export class AudioVoiceManager {
           this.handsFreeEnabled = false;
           this.speak('Speech network is unavailable. Camera alerts remain active.', {
             priority: 'high',
+            channel: 'status',
             force: true
           });
         }
@@ -522,28 +578,49 @@ export class AudioVoiceManager {
       }
     };
 
-    this.recognition.onend = () => {
+    rec.onend = () => {
+      if (token !== this._sessionToken) return;
       this.isListening = false;
       this.onListeningChange(false);
+
+      if (this._pendingStartOpts) {
+        const nextOpts = this._pendingStartOpts;
+        this._pendingStartOpts = null;
+        this.startVoiceRecognition(nextOpts);
+        return;
+      }
+
       if (singleTurn && this.setupCaptureMode && !gotResult && lastError === 'no-speech' && this.onSetupNoSpeech) {
         this.onSetupNoSpeech();
         return;
       }
-      if (!singleTurn && !this.privacyMode && this.handsFreeEnabled && !this._pausedForSpeech && !this.isSpeaking && !this._waitingMsg && !this._gapTimer) {
-        const delay = this._consecutiveErrors > 0 ? Math.min(3000, 650 * this._consecutiveErrors) : 450;
+      if (!this.privacyMode && this.handsFreeEnabled && !this._pausedForSpeech && !this.isSpeaking && !this._waitingMsg && !this._gapTimer) {
+        const delay = this._consecutiveErrors > 0 ? Math.min(3000, 650 * this._consecutiveErrors) : 280;
         this.scheduleResumeListening(delay);
       }
     };
 
     try {
-      this.recognition.start();
+      rec.start();
       return true;
     } catch (_err) {
-      this.isListening = false;
-      this.onListeningChange(false);
+      if (token === this._sessionToken) {
+        this.isListening = false;
+        this.onListeningChange(false);
+      }
       return false;
     }
   }
+}
+
+function cleanPlaceQuery(raw) {
+  let q = String(raw || '').trim();
+  q = q.replace(/^(?:me\s+to|me\s+a|me\s+the|to|for)\s+/i, '');
+  const isNearest = /\b(?:nearest|closest|near me|nearby|close by)\b/i.test(q);
+  q = q.replace(/\b(?:near me|nearby|around me|around here|close to me|close by|nearest|closest)\b/gi, ' ');
+  q = q.replace(/^(?:a|an|the|some|any)\s+/i, '');
+  q = q.replace(/\s+/g, ' ').trim();
+  return { query: q, isNearest };
 }
 
 export function parseVoiceIntent(rawCommand) {
@@ -639,15 +716,21 @@ export function parseVoiceIntent(rawCommand) {
   if (/\b(is (?:it )?safe(?: to (?:walk|cross|go|move))?|can i (?:walk|cross|go|move)(?: forward| ahead)?|is (?:the )?(?:path|way|front) (?:clear|free|safe)|path clear|clear path)\b/.test(norm)) {
     return { type: 'YES_NO', question: 'PATH_CLEAR' };
   }
-  if (/\b(is there (?:a |an |any )?(?:obstacle|wall|barrier|person|car|something|anything)(?: ahead)?|any (?:obstacle|wall)|is (?:anything|anyone|someone|something) (?:ahead|there|in front))\b/.test(norm)) {
+  if (/\b(is there (?:a |an |any )?(?:obstacle|wall|barrier|door|stairs|steps|person|car|something|anything)(?: ahead)?|any (?:obstacle|wall|stairs|door)|is (?:anything|anyone|someone|something) (?:ahead|there|in front))\b/.test(norm)) {
     return { type: 'YES_NO', question: 'ANY_OBSTACLE' };
   }
 
-  // Navigation queries
+  // Street location & Navigation queries
+  if (/\b(where am i|what street am i on|which street am i on|what road is this|my current location|current location|current address)\b/.test(norm)) {
+    return { type: 'WHERE_AM_I' };
+  }
   if (/\b(am i (?:going|moving|walking|heading) (?:the )?right way|right direction|right way|check direction|which direction|am i on track)\b/.test(norm)) {
     return { type: 'CHECK_DIRECTION' };
   }
-  if (/\b(how far is my destination|how far|distance to destination|remaining|how long|minutes left|eta)\b/.test(norm)) {
+  if (
+    /^(?:how far|eta|remaining|how long|how long left|how many minutes)$/.test(norm) ||
+    /\b(how far (?:is (?:my|the) destination|am i|left|to go)|distance to destination|minutes left)\b/.test(norm)
+  ) {
     return { type: 'HOW_FAR' };
   }
   if (/\b(pause navigation|pause guidance|pause)\b|ನಿಲ್ಲಿ/.test(norm)) {
@@ -659,7 +742,7 @@ export function parseVoiceIntent(rawCommand) {
   if (/^(?:help me navigate|start navigation|navigate|navigation|guide me|take me somewhere)$/.test(norm)) {
     return { type: 'START_NAV' };
   }
-  if (/\b(where to go|where should i go|which way|where am i|status|route status)\b/.test(norm)) {
+  if (/\b(where to go|where should i go|which way|status|route status|overview)\b/.test(norm)) {
     return { type: 'WHERE_TO_GO' };
   }
   if (/\b(next step|next instruction|next turn|next|done)\b/.test(norm)) {
@@ -671,17 +754,28 @@ export function parseVoiceIntent(rawCommand) {
   if (/\b(clear|cancel|stop)\s+(?:the\s+)?(route|navigation)\b/.test(norm)) {
     return { type: 'CLEAR_ROUTE' };
   }
-
-  const nearestMatch = norm.match(/\b(?:where is (?:the )?|nearest|closest|find)\s+(?:the\s+)?(.+)/);
-  if (nearestMatch && nearestMatch[1]) {
-    return { type: 'NAVIGATE', query: nearestMatch[1].trim() };
-  }
   if (/ಆಸ್ಪತ್ರೆ/.test(String(rawCommand || ''))) {
-    return { type: 'NAVIGATE', query: 'hospital' };
+    return { type: 'NAVIGATE', query: 'hospital', isNearest: true };
   }
-  const navMatch = norm.match(/(?:take me to|navigate to|go to|route to|directions to|how do i get to|get to)\s+(?:the\s+)?(.+)/);
+
+  // Explicit navigation / street search phrases (handles "navigate me to ...", "navigate me nearest ...", etc.)
+  const navRegex =
+    /(?:i want to go to|i need to go to|take me(?:\s+to)?|navigate(?:\s+me)?(?:\s+to)?|guide(?:\s+me)?(?:\s+to)?|walk to|head to|lead me to|direct me to|go to|route to|directions (?:to|for)|how do i get to|how far is|get to|search for|search)\s+(.+)/;
+  const navMatch = norm.match(navRegex);
   if (navMatch && navMatch[1]) {
-    return { type: 'NAVIGATE', query: navMatch[1].trim() };
+    const cleaned = cleanPlaceQuery(navMatch[1]);
+    if (cleaned.query) {
+      return { type: 'NAVIGATE', query: cleaned.query, isNearest: cleaned.isNearest };
+    }
+  }
+
+  const nearestMatch = norm.match(/\b(?:where is|nearest|closest|find)\s+(.+)/);
+  if (nearestMatch && nearestMatch[1]) {
+    const isNearestHint = /\b(?:nearest|closest)\b/.test(norm);
+    const cleaned = cleanPlaceQuery(nearestMatch[1]);
+    if (cleaned.query) {
+      return { type: 'NAVIGATE', query: cleaned.query, isNearest: isNearestHint || cleaned.isNearest };
+    }
   }
 
   return { type: 'UNKNOWN', raw: norm };

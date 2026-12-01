@@ -1,4 +1,4 @@
-// Layer 1 — Global GPS, Nominatim Search, OSRM Walking Route & OSM Mini-Map
+// Layer 1 — Global GPS, Nominatim Search, Reverse Street Lookup, OSRM Walking Route & OSM Mini-Map
 
 export function haversineMeters(lat1, lon1, lat2, lon2) {
   const toRad = (deg) => (deg * Math.PI) / 180;
@@ -35,28 +35,53 @@ export function clockFaceHour(deltaDeg) {
   return hour === 0 ? 12 : hour;
 }
 
+function pointToSegmentMeters(lat, lon, latA, lonA, latB, lonB) {
+  const cosLat = Math.cos((lat * Math.PI) / 180);
+  const metersPerDegLat = 111320;
+  const metersPerDegLon = 111320 * Math.max(0.2, cosLat);
+
+  const px = (lon - lonA) * metersPerDegLon;
+  const py = (lat - latA) * metersPerDegLat;
+  const bx = (lonB - lonA) * metersPerDegLon;
+  const by = (latB - latA) * metersPerDegLat;
+
+  const lenSq = bx * bx + by * by;
+  if (lenSq <= 1e-6) return Math.hypot(px, py);
+  const t = Math.max(0, Math.min(1, (px * bx + py * by) / lenSq));
+  return Math.hypot(px - t * bx, py - t * by);
+}
+
 export class GlobalNavigationManager {
-  constructor({ canvas, onStatus, onRouteUpdate, onDirectionChange, onApproachingTurn, onChoices, onLog }) {
+  constructor({ canvas, onStatus, onRouteUpdate, onDirectionChange, onApproachingTurn, onArrived, onRerouting, onChoices, onLog }) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onStatus = onStatus;
     this.onRouteUpdate = onRouteUpdate;
     this.onDirectionChange = onDirectionChange || (() => {});
     this.onApproachingTurn = onApproachingTurn || (() => {});
+    this.onArrived = onArrived || (() => {});
+    this.onRerouting = onRerouting || (() => {});
     this.onChoices = onChoices;
     this.onLog = onLog || (() => {});
 
-    this.origin = null; // { lat, lon, label, accuracyMeters, isWeak }
+    this.origin = null; // { lat, lon, label, accuracyMeters, isWeak, isDemo, updatedAtMs }
     this.prevGpsFix = null;
     this.userHeadingDeg = null;
     this._sinEma = null;
     this._cosEma = null;
     this.headingSource = null;
     this.compassStarted = false;
+    this._lastCompassEmitMs = 0;
+
     this.destination = null;
     this.route = null;
     this.currentStepIndex = 0;
     this._announcedApproachingStep = -1;
+    this._arrivedAnnounced = false;
+    this._offRouteStreak = 0;
+    this._lastRerouteMs = 0;
+    this._rerouting = false;
+
     this.watchId = null;
     this.tileCache = new Map();
 
@@ -64,7 +89,7 @@ export class GlobalNavigationManager {
   }
 
   smoothHeading(rawDeg) {
-    const alpha = 0.15;
+    const alpha = 0.2;
     const rad = (rawDeg * Math.PI) / 180;
     const s = Math.sin(rad);
     const c = Math.cos(rad);
@@ -80,18 +105,20 @@ export class GlobalNavigationManager {
 
     const handler = (e) => {
       let heading = null;
-      if (typeof e.webkitCompassHeading === 'number') {
+      if (typeof e.webkitCompassHeading === 'number' && Number.isFinite(e.webkitCompassHeading)) {
         heading = e.webkitCompassHeading;
-      } else if (e.absolute && typeof e.alpha === 'number') {
-        heading = (360 - e.alpha) % 360;
-      } else if (typeof e.alpha === 'number' && this.headingSource !== 'gps') {
+      } else if (e.absolute === true && typeof e.alpha === 'number' && Number.isFinite(e.alpha)) {
         heading = (360 - e.alpha) % 360;
       }
-      if (heading !== null && Number.isFinite(heading)) {
+      if (heading !== null) {
         this.smoothHeading((heading + 360) % 360);
         this.headingSource = 'compass';
-        this.onDirectionChange(this.getDirectionAlignment());
-        this.drawMiniMap();
+        const now = performance.now();
+        if (now - this._lastCompassEmitMs >= 250) {
+          this._lastCompassEmitMs = now;
+          this.onDirectionChange(this.getDirectionAlignment());
+          this.drawMiniMap();
+        }
       }
     };
 
@@ -108,7 +135,7 @@ export class GlobalNavigationManager {
   }
 
   useDemoLocation(lat = 12.9716, lon = 77.5946, label = 'Demo Location (Indoor Sample)') {
-    this.origin = { lat, lon, label, accuracyMeters: null, isWeak: true, isDemo: true };
+    this.origin = { lat, lon, label, accuracyMeters: null, isWeak: true, isDemo: true, updatedAtMs: Date.now() };
     this.onStatus(`Demo GPS: ${lat.toFixed(4)}, ${lon.toFixed(4)} (${label})`);
     this.onLog(`GPS set to demo origin: ${label}`);
     this.drawMiniMap();
@@ -127,14 +154,15 @@ export class GlobalNavigationManager {
           label: isWeak ? 'Weak GPS' : 'Live GPS',
           accuracyMeters: acc,
           isWeak,
-          isDemo: false
+          isDemo: false,
+          updatedAtMs: Date.now()
         };
-        if (typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)) {
+        if (typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading) && (pos.coords.speed ?? 1) > 0.3) {
           this.smoothHeading(pos.coords.heading);
           this.headingSource = 'gps';
         } else if (this.prevGpsFix) {
           const moved = haversineMeters(this.prevGpsFix.lat, this.prevGpsFix.lon, nextFix.lat, nextFix.lon);
-          if (moved >= 3.0 && !isWeak) {
+          if (moved >= 2.5 && !isWeak) {
             this.smoothHeading(bearingDegrees(this.prevGpsFix.lat, this.prevGpsFix.lon, nextFix.lat, nextFix.lon));
             this.headingSource = 'gps';
             this.prevGpsFix = nextFix;
@@ -151,7 +179,7 @@ export class GlobalNavigationManager {
         this.drawMiniMap();
       },
       () => {},
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
     );
   }
 
@@ -168,7 +196,9 @@ export class GlobalNavigationManager {
     const targetBearing = Math.round(bearingDegrees(this.origin.lat, this.origin.lon, target.lat, target.lon));
     const cardinal = compassName(targetBearing);
     const remaining = this.getRemainingSummary();
-    const distMeters = remaining ? remaining.remainingMeters : Math.round(haversineMeters(this.origin.lat, this.origin.lon, this.destination.lat, this.destination.lon));
+    const distMeters = remaining
+      ? remaining.remainingMeters
+      : Math.round(haversineMeters(this.origin.lat, this.origin.lon, this.destination.lat, this.destination.lon));
 
     if (this.userHeadingDeg === null) {
       return {
@@ -236,28 +266,81 @@ export class GlobalNavigationManager {
     };
   }
 
-  checkAutoAdvanceTurn() {
-    if (!this.route || !this.origin) return;
-    const nextIdx = this.currentStepIndex + 1;
-    const nextManeuver = this.route.steps[nextIdx];
-    if (!nextManeuver || !nextManeuver.location) return;
+  distanceToRouteMeters() {
+    if (!this.origin || !this.route?.coordinates || this.route.coordinates.length < 2) return 0;
+    const coords = this.route.coordinates;
+    let minD = Infinity;
+    for (let i = 0; i < coords.length - 1; i++) {
+      const [latA, lonA] = coords[i];
+      const [latB, lonB] = coords[i + 1];
+      const d = pointToSegmentMeters(this.origin.lat, this.origin.lon, latA, lonA, latB, lonB);
+      if (d < minD) minD = d;
+    }
+    return minD;
+  }
 
-    const dist = haversineMeters(
+  checkAutoAdvanceTurn() {
+    if (!this.route || !this.origin || !this.destination) return;
+
+    // 1. Arrival check
+    const distToDest = haversineMeters(
       this.origin.lat,
       this.origin.lon,
-      nextManeuver.location.lat,
-      nextManeuver.location.lon
+      this.destination.lat,
+      this.destination.lon
     );
+    if (distToDest <= 15 && !this._arrivedAnnounced) {
+      this._arrivedAnnounced = true;
+      this.currentStepIndex = Math.max(0, this.route.steps.length - 1);
+      this.onArrived({ destination: this.destination, distanceMeters: Math.round(distToDest) });
+      return;
+    }
 
-    if (dist <= 12) {
-      this.nextStep();
-    } else if (dist <= 40 && this._announcedApproachingStep !== nextIdx) {
-      this._announcedApproachingStep = nextIdx;
-      this.onApproachingTurn({
-        distanceMeters: Math.round(dist),
-        instruction: nextManeuver.instruction,
-        spokenPrompt: `In ${Math.round(dist)} meters, ${nextManeuver.instruction.charAt(0).toLowerCase()}${nextManeuver.instruction.slice(1)}.`
-      });
+    // 2. Step auto-advance & approaching turn cue
+    const nextIdx = this.currentStepIndex + 1;
+    const nextManeuver = this.route.steps[nextIdx];
+    if (nextManeuver && nextManeuver.location) {
+      const dist = haversineMeters(
+        this.origin.lat,
+        this.origin.lon,
+        nextManeuver.location.lat,
+        nextManeuver.location.lon
+      );
+
+      if (dist <= 13) {
+        this.nextStep();
+        return;
+      }
+      if (dist <= 40 && this._announcedApproachingStep !== nextIdx) {
+        this._announcedApproachingStep = nextIdx;
+        const cleanInst = nextManeuver.instruction.charAt(0).toLowerCase() + nextManeuver.instruction.slice(1);
+        this.onApproachingTurn({
+          stepIndex: nextIdx,
+          distanceMeters: Math.round(dist),
+          instruction: nextManeuver.instruction,
+          spokenPrompt: `In ${Math.round(dist)} meters, ${cleanInst}.`
+        });
+      }
+    }
+
+    // 3. Off-route automatic rerouting when outdoors with solid GPS
+    const now = Date.now();
+    if (!this.origin.isWeak && !this.origin.isDemo && !this.route.isApproximate && !this._rerouting) {
+      const devMeters = this.distanceToRouteMeters();
+      if (devMeters > 45) {
+        this._offRouteStreak += 1;
+        if (this._offRouteStreak >= 2 && now - this._lastRerouteMs > 20000) {
+          this._offRouteStreak = 0;
+          this._lastRerouteMs = now;
+          this._rerouting = true;
+          this.onRerouting({ destination: this.destination, deviationMeters: Math.round(devMeters) });
+          this.routeTo(this.destination, { isReroute: true }).finally(() => {
+            this._rerouting = false;
+          });
+        }
+      } else {
+        this._offRouteStreak = 0;
+      }
     }
   }
 
@@ -268,45 +351,89 @@ export class GlobalNavigationManager {
     }
 
     this.onStatus('GPS: Acquiring location...');
+    const applyPosition = (pos, resolve) => {
+      const acc = Math.round(pos.coords.accuracy || 999);
+      const isWeak = acc > 60;
+      this.origin = {
+        lat: pos.coords.latitude,
+        lon: pos.coords.longitude,
+        label: isWeak ? 'Weak GPS' : 'Live GPS',
+        accuracyMeters: acc,
+        isWeak,
+        isDemo: false,
+        updatedAtMs: Date.now()
+      };
+      this.prevGpsFix = this.origin;
+      this.onStatus(
+        `${isWeak ? 'Weak GPS' : 'GPS Fix'}: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${acc}m)`
+      );
+      this.startWatchingGps();
+      this.drawMiniMap();
+      resolve({ ok: true, origin: this.origin, isWeak });
+    };
+
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const acc = Math.round(pos.coords.accuracy || 999);
-          const isWeak = acc > 45;
-          this.origin = {
-            lat: pos.coords.latitude,
-            lon: pos.coords.longitude,
-            label: isWeak ? 'Weak GPS' : 'Live GPS',
-            accuracyMeters: acc,
-            isWeak,
-            isDemo: false
-          };
-          this.onStatus(
-            `${isWeak ? 'Weak GPS' : 'GPS Fix'}: ${this.origin.lat.toFixed(5)}, ${this.origin.lon.toFixed(5)} (±${acc}m)`
-          );
-          this.startWatchingGps();
-          this.drawMiniMap();
-          resolve({ ok: true, origin: this.origin, isWeak });
-        },
+        (pos) => applyPosition(pos, resolve),
         (err) => {
-          const denied = err.code === 1;
-          this.onStatus(denied ? 'GPS permission denied.' : `GPS unavailable (${err.message}).`);
-          resolve({ ok: false, permissionDenied: denied, error: err.message });
+          if (err.code === 1) {
+            this.onStatus('GPS permission denied.');
+            resolve({ ok: false, permissionDenied: true, error: err.message });
+            return;
+          }
+          // Fallback to network/Wi-Fi location when high-accuracy GPS times out (common on laptops/indoors)
+          navigator.geolocation.getCurrentPosition(
+            (pos) => applyPosition(pos, resolve),
+            (err2) => {
+              const denied2 = err2.code === 1;
+              this.onStatus(denied2 ? 'GPS permission denied.' : `GPS unavailable (${err2.message}).`);
+              resolve({ ok: false, permissionDenied: denied2, error: err2.message });
+            },
+            { enableHighAccuracy: false, timeout: 5000, maximumAge: 60000 }
+          );
         },
-        { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
+        { enableHighAccuracy: true, timeout: 6000, maximumAge: 5000 }
       );
     });
+  }
+
+  async ensureFreshStreetGps() {
+    const stale = !this.origin || (Date.now() - (this.origin.updatedAtMs || 0) > 20000);
+    if (!this.origin || this.origin.isDemo || this.origin.isWeak || stale) {
+      const gpsRes = await this.requestLiveGps();
+      if (!gpsRes.ok && !this.origin) {
+        return { ok: false, permissionDenied: gpsRes.permissionDenied };
+      }
+    }
+    return { ok: true, origin: this.origin };
+  }
+
+  async reverseLookupCurrentLocation() {
+    const gps = await this.ensureFreshStreetGps();
+    if (!gps.ok || !this.origin) {
+      return { ok: false, needsGps: true, permissionDenied: gps.permissionDenied };
+    }
+    try {
+      const params = new URLSearchParams({
+        lat: String(this.origin.lat),
+        lon: String(this.origin.lon)
+      });
+      const res = await fetch(`/api/reverse?${params.toString()}`);
+      if (!res.ok) return { ok: false, origin: this.origin };
+      const data = await res.json();
+      return { ok: true, origin: this.origin, ...data };
+    } catch (_err) {
+      return { ok: false, origin: this.origin };
+    }
   }
 
   async searchCandidates(query) {
     const clean = String(query || '').trim();
     if (!clean) return { ok: false, offline: false, results: [] };
 
-    if (!this.origin) {
-      const gpsRes = await this.requestLiveGps();
-      if (!gpsRes.ok && !this.origin) {
-        return { ok: false, needsGps: true, permissionDenied: gpsRes.permissionDenied, results: [] };
-      }
+    const gps = await this.ensureFreshStreetGps();
+    if (!gps.ok) {
+      return { ok: false, needsGps: true, permissionDenied: gps.permissionDenied, results: [] };
     }
 
     const params = new URLSearchParams({
@@ -344,20 +471,44 @@ export class GlobalNavigationManager {
 
   getRemainingSummary() {
     if (!this.route || !this.route.steps.length) return null;
-    const remainingSteps = this.route.steps.slice(this.currentStepIndex);
-    const remainingMeters = remainingSteps.reduce((acc, s) => acc + (s.distanceMeters || 0), 0);
+    let remainingMeters = 0;
+    const nextStep = this.route.steps[this.currentStepIndex + 1] || null;
+
+    if (this.origin && nextStep && nextStep.location) {
+      remainingMeters += haversineMeters(
+        this.origin.lat,
+        this.origin.lon,
+        nextStep.location.lat,
+        nextStep.location.lon
+      );
+      for (let i = this.currentStepIndex + 1; i < this.route.steps.length; i++) {
+        remainingMeters += this.route.steps[i].distanceMeters || 0;
+      }
+    } else if (this.origin && this.destination) {
+      remainingMeters = haversineMeters(
+        this.origin.lat,
+        this.origin.lon,
+        this.destination.lat,
+        this.destination.lon
+      );
+    } else {
+      const remainingSteps = this.route.steps.slice(this.currentStepIndex);
+      remainingMeters = remainingSteps.reduce((acc, s) => acc + (s.distanceMeters || 0), 0);
+    }
+
+    remainingMeters = Math.round(remainingMeters);
     const remainingMinutes = Math.max(1, Math.round(remainingMeters / 72));
     return {
       destinationName: this.destination?.shortName || 'destination',
       remainingMeters,
       remainingMinutes,
-      stepsLeft: remainingSteps.length,
+      stepsLeft: Math.max(1, this.route.steps.length - this.currentStepIndex),
       currentStep: this.getCurrentInstruction(),
-      nextStep: this.route.steps[this.currentStepIndex + 1] || null
+      nextStep
     };
   }
 
-  async routeTo(dest) {
+  async routeTo(dest, options = {}) {
     if (!this.origin) this.useDemoLocation();
     this.destination = dest;
 
@@ -373,12 +524,14 @@ export class GlobalNavigationManager {
     this.route = route;
     this.currentStepIndex = 0;
     this._announcedApproachingStep = -1;
+    this._arrivedAnnounced = false;
+    this._offRouteStreak = 0;
 
     this.onLog(
       `Route ready (${route.provider}): ${route.distanceMeters}m, ~${Math.max(1, Math.round(route.durationSeconds / 60))} min`
     );
     this.drawMiniMap();
-    this.emitStep();
+    this.emitStep({ isReroute: Boolean(options.isReroute) });
     return route;
   }
 
@@ -387,6 +540,8 @@ export class GlobalNavigationManager {
     this.route = null;
     this.currentStepIndex = 0;
     this._announcedApproachingStep = -1;
+    this._arrivedAnnounced = false;
+    this._offRouteStreak = 0;
     this.onChoices([]);
     this.drawMiniMap();
     this.onRouteUpdate(null);
@@ -415,7 +570,7 @@ export class GlobalNavigationManager {
     return this.route.steps[this.currentStepIndex] || null;
   }
 
-  emitStep() {
+  emitStep(meta = {}) {
     if (!this.route) {
       this.onRouteUpdate(null);
       return;
@@ -426,7 +581,8 @@ export class GlobalNavigationManager {
       route: this.route,
       stepIndex: this.currentStepIndex,
       totalSteps: this.route.steps.length,
-      step
+      step,
+      isReroute: Boolean(meta.isReroute)
     });
   }
 
@@ -466,7 +622,6 @@ export class GlobalNavigationManager {
     ctx.fillStyle = '#0d1522';
     ctx.fillRect(0, 0, W, H);
 
-    // Subtle grid fallback
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
     ctx.lineWidth = 1;
     for (let x = 0; x < W; x += 30) {
@@ -486,7 +641,7 @@ export class GlobalNavigationManager {
       ctx.fillStyle = '#94a3b8';
       ctx.font = '14px system-ui, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('Click "Use GPS" or "Demo GPS" to initialize map', W / 2, H / 2);
+      ctx.fillText('Click "Locate me" or "Demo location" to initialize map', W / 2, H / 2);
       return;
     }
 
@@ -509,7 +664,6 @@ export class GlobalNavigationManager {
       };
     };
 
-    // Draw surrounding OSM tiles
     const baseTx = Math.floor(centerTile.x);
     const baseTy = Math.floor(centerTile.y);
     for (let dx = -1; dx <= 1; dx++) {
@@ -525,11 +679,9 @@ export class GlobalNavigationManager {
       }
     }
 
-    // Slight dark tint so route polyline stays high-contrast
     ctx.fillStyle = 'rgba(11, 15, 23, 0.28)';
     ctx.fillRect(0, 0, W, H);
 
-    // Draw route polyline
     if (this.route && this.route.coordinates && this.route.coordinates.length > 1) {
       ctx.strokeStyle = this.route.isApproximate ? '#f59e0b' : '#38bdf8';
       ctx.lineWidth = 4;
@@ -544,7 +696,6 @@ export class GlobalNavigationManager {
       ctx.setLineDash([]);
     }
 
-    // Draw current active turn marker
     const step = this.getCurrentInstruction();
     if (step && step.location) {
       const { px, py } = project(step.location.lat, step.location.lon);
@@ -554,7 +705,6 @@ export class GlobalNavigationManager {
       ctx.fill();
     }
 
-    // Draw destination pin
     if (this.destination) {
       const { px, py } = project(this.destination.lat, this.destination.lon);
       ctx.fillStyle = '#ef4444';
@@ -566,7 +716,6 @@ export class GlobalNavigationManager {
       ctx.stroke();
     }
 
-    // Draw user origin pin & live heading arrow
     const userPt = project(this.origin.lat, this.origin.lon);
     if (this.userHeadingDeg !== null) {
       const rad = ((this.userHeadingDeg - 90) * Math.PI) / 180;

@@ -82,30 +82,43 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Nominatim geocoding proxy with 50 km GPS viewbox bias and 1 req/s rate guard
-app.get('/api/geocode', async (req, res) => {
-  const query = String(req.query.q || '').trim();
-  if (!query) {
-    return res.status(400).json({ error: 'Missing query parameter q' });
-  }
+function cleanGeocodeQuery(raw) {
+  let q = String(raw || '').trim();
+  q = q.replace(/\b(?:near me|nearby|around me|around here|close to me|close by|nearest|closest)\b/gi, ' ');
+  q = q.replace(/^(?:a|an|the|some|any)\s+/i, '');
+  return q.replace(/\s+/g, ' ').trim();
+}
 
+async function waitForNominatimSlot() {
   const now = Date.now();
   const waitMs = Math.max(0, 1050 - (now - lastNominatimRequestMs));
   if (waitMs > 0) {
     await new Promise((r) => setTimeout(r, waitMs));
   }
   lastNominatimRequestMs = Date.now();
+}
+
+// Nominatim geocoding proxy with 50 km GPS viewbox bias, distance sorting, and 1 req/s rate guard
+app.get('/api/geocode', async (req, res) => {
+  const rawQuery = String(req.query.q || '').trim();
+  const query = cleanGeocodeQuery(rawQuery) || rawQuery;
+  if (!query) {
+    return res.status(400).json({ error: 'Missing query parameter q' });
+  }
+
+  await waitForNominatimSlot();
 
   const params = new URLSearchParams({
     q: query,
     format: 'jsonv2',
-    limit: '5',
+    limit: '10',
     addressdetails: '1'
   });
 
   const lat = Number(req.query.lat);
   const lon = Number(req.query.lon);
-  if (Number.isFinite(lat) && Number.isFinite(lon)) {
+  const hasOrigin = Number.isFinite(lat) && Number.isFinite(lon);
+  if (hasOrigin) {
     // ~50 km viewbox around user's current GPS coordinates
     const dLat = 0.45;
     const dLon = 0.45 / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
@@ -124,16 +137,82 @@ app.get('/api/geocode', async (req, res) => {
       return res.status(502).json({ error: `Nominatim error ${response.status}` });
     }
     const items = await response.json();
-    const results = items.map((item) => ({
-      name: item.display_name,
-      shortName: item.name || item.display_name.split(',')[0],
-      lat: Number(item.lat),
-      lon: Number(item.lon),
-      type: item.type || item.class || 'place'
-    }));
+    const mapped = items.map((item) => {
+      const itemLat = Number(item.lat);
+      const itemLon = Number(item.lon);
+      const distanceMeters = hasOrigin ? Math.round(haversineMeters(lat, lon, itemLat, itemLon)) : null;
+      const bearing = hasOrigin ? Math.round(bearingDegrees(lat, lon, itemLat, itemLon)) : null;
+      return {
+        name: item.display_name,
+        shortName: item.name || item.display_name.split(',')[0],
+        lat: itemLat,
+        lon: itemLon,
+        type: item.type || item.class || 'place',
+        distanceMeters,
+        cardinal: bearing !== null ? compassDirection(bearing) : null
+      };
+    });
+
+    if (hasOrigin) {
+      mapped.sort((a, b) => (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity));
+    }
+
+    // Deduplicate nearly identical results at the same spot/name
+    const results = [];
+    for (const item of mapped) {
+      const duplicate = results.some(
+        (existing) =>
+          existing.shortName.toLowerCase() === item.shortName.toLowerCase() &&
+          haversineMeters(existing.lat, existing.lon, item.lat, item.lon) < 40
+      );
+      if (!duplicate) results.push(item);
+      if (results.length >= 5) break;
+    }
+
     res.json({ results });
   } catch (err) {
     res.status(502).json({ error: 'Geocoding unavailable (offline or timed out)', detail: err.message });
+  }
+});
+
+// Nominatim reverse geocoding for "where am I?" street orientation
+app.get('/api/reverse', async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    return res.status(400).json({ error: 'Invalid coordinates' });
+  }
+
+  await waitForNominatimSlot();
+
+  try {
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lon: String(lon),
+      format: 'jsonv2',
+      addressdetails: '1'
+    });
+    const response = await fetch(`https://nominatim.openstreetmap.org/reverse?${params.toString()}`, {
+      headers: {
+        'User-Agent': 'SmartGuideAI-Web/1.0 (assistive-navigation-project)',
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!response.ok) {
+      return res.status(502).json({ error: `Nominatim reverse error ${response.status}` });
+    }
+    const data = await response.json();
+    const addr = data.address || {};
+    const street = addr.road || addr.pedestrian || addr.footway || addr.path || addr.residential || '';
+    const area = addr.neighbourhood || addr.suburb || addr.quarter || addr.city_district || addr.city || addr.town || '';
+    res.json({
+      street,
+      area,
+      displayName: data.display_name || ''
+    });
+  } catch (err) {
+    res.status(502).json({ error: 'Reverse geocoding unavailable', detail: err.message });
   }
 });
 
@@ -167,7 +246,12 @@ function humanizeManeuver(step) {
     return `At the fork, keep ${dir}${ontoRoad}`.trim();
   }
   if (type === 'roundabout' || type === 'rotary') {
-    return `Take the roundabout${ontoRoad}`.trim();
+    const exitPart = m.exit ? `exit ${m.exit} at ` : '';
+    return `Take ${exitPart}the roundabout${ontoRoad}`.trim();
+  }
+  if (type === 'merge') {
+    const dir = modifier ? ` ${modifier}` : '';
+    return `Merge${dir}${ontoRoad}`.trim();
   }
   if (type === 'turn') {
     const dir = modifier ? ` ${modifier}` : '';

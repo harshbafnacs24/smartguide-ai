@@ -116,6 +116,7 @@ let settings = loadSettings();
 const state = {
   appState: AppState.IDLE,
   cocoModel: null,
+  cocoBusy: false,
   sourceMode: 'idle', // 'idle' | 'camera' | 'video' | 'image' | 'sim'
   stream: null,
   rafId: null,
@@ -131,7 +132,8 @@ const state = {
   simPhase: 0,
 
   activeRouteInfo: null,
-  pendingDialogue: null, // null | { type: 'ASK_DESTINATION' } | { type: 'CHOOSE_DESTINATION', options }
+  pendingDialogue: null, // null | { type: 'ASK_DESTINATION' } | { type: 'CHOOSE_DESTINATION', options, createdAt }
+  pendingNavPrompt: null, // deferred turn/arrival prompt when danger interrupted
   setupStep: null, // null | 'AWAIT_NICKNAME' | 'CONFIRM_NICKNAME'
   setupRetries: 0,
   pendingNickname: '',
@@ -139,6 +141,11 @@ const state = {
 
   lastSpokenAction: 'CONTINUE',
   lastSpokenTargetId: null,
+  lastSpokenObstacleKey: '',
+  lastSpokenObstacleDist: null,
+  lastFeedbackSeverity: 'safe',
+  lastFeedbackTargetId: null,
+  lastUserCommandAt: 0,
   lastSeverity: 'safe',
   lastDirectionStatus: null,
   lastDirectionSpokenAt: 0,
@@ -175,12 +182,16 @@ const audioVoice = new AudioVoiceManager({
   onSetupSpeech: (spokenText) => handleSetupVoiceResponse(spokenText),
   onSetupNoSpeech: () => handleSetupNoSpeech(),
   onWakeDetected: () => setAppState(AppState.WAKE_DETECTED),
-  onWakeRejected: () => {
-    els.assistantReplyLine.textContent = `Ignored speech without wake name "${settings.nickname}" (privacy filter).`;
+  onWakeRejected: (heardText) => {
+    const snippet = heardText ? `Heard "${heardText}". ` : '';
+    els.assistantReplyLine.textContent = `${snippet}Say "${settings.nickname}" first, or tap Speak Command.`;
   },
   onListeningChange: (listening) => {
     els.voiceCmdBtn.classList.toggle('btn-listening', listening);
     els.voiceCmdBtn.textContent = listening ? '🎙️ Listening...' : '🎙️ Speak Command';
+    if (!state.privacyMode) {
+      els.handsFreePill.textContent = listening ? 'LISTENING' : (audioVoice.handsFreeEnabled ? 'ACTIVE' : 'IDLE');
+    }
     if (listening && !state.setupStep) {
       setAppState(AppState.LISTENING);
     } else if (!listening && state.appState === AppState.LISTENING) {
@@ -208,7 +219,9 @@ const navManager = new GlobalNavigationManager({
   onChoices: renderGeocodeChoices,
   onRouteUpdate: handleRouteUpdate,
   onDirectionChange: handleDirectionUpdate,
-  onApproachingTurn: handleApproachingTurn
+  onApproachingTurn: handleApproachingTurn,
+  onArrived: handleArrived,
+  onRerouting: handleRerouting
 });
 
 function applyTheme(theme) {
@@ -490,7 +503,7 @@ function handleSetupVoiceResponse(spokenText) {
   }
 }
 
-function finalizeNickname(rawName) {
+async function finalizeNickname(rawName) {
   const nick = sanitizeNickname(rawName);
   if (!nick) {
     audioVoice.speak('Please enter or say a valid short nickname.', { priority: PRIORITY.DESCRIPTION, force: true });
@@ -500,24 +513,40 @@ function finalizeNickname(rawName) {
   state.setupStep = null;
   state.pendingNickname = '';
   audioVoice.setSetupCaptureMode(false);
+  const onlineConsent = settings.allowOnlineSpeech !== null
+    ? Boolean(settings.allowOnlineSpeech)
+    : Boolean(els.setupOnlineSpeechCheck.checked);
   settings = saveSettings({
     nickname: nick,
-    setupCompleted: true
+    setupCompleted: true,
+    allowOnlineSpeech: onlineConsent
   });
   els.setupSection.hidden = true;
   syncSettingsUI();
-  refreshSpeechDisclosure();
+  await audioVoice.refreshSpeechCapability();
+  await refreshSpeechDisclosure();
   syncDerivedState();
 
-  audioVoice.speak(
-    `${nick} is ready. You can say ${nick} followed by a command whenever you need help.`,
-    { priority: PRIORITY.DESCRIPTION, force: true }
-  );
-
-  if (!state.privacyMode && (audioVoice.useLocalSpeech || settings.allowOnlineSpeech)) {
+  const canListen = !state.privacyMode && (audioVoice.useLocalSpeech || settings.allowOnlineSpeech);
+  if (canListen) {
+    audioVoice.armFollowUp(20000);
     audioVoice.setHandsFree(true);
     updateHandsFreeLabels();
   }
+
+  audioVoice.speak(
+    `${nick} is ready. I am listening — say a command now, or say ${nick} before any command.`,
+    {
+      priority: PRIORITY.DESCRIPTION,
+      channel: 'response',
+      force: true,
+      onDone: () => {
+        if (canListen) {
+          audioVoice.armFollowUp(20000);
+        }
+      }
+    }
+  );
 }
 
 // ============================================================
@@ -553,7 +582,7 @@ async function loadAiModels() {
 
   if (settings.segmentationEnabled && health.hasSegmentationModel) {
     const segOk = await sceneSegmenter.load(health.segmentationModelUrl || '/models/segformer_ade20k/model_quantized.onnx');
-    statuses.push(segOk ? 'SegFormer ADE20K (walls/floor/road/stairs, local)' : 'Segmentation fallback (WallDetector)');
+    statuses.push(segOk ? 'SegFormer ADE20K (walls/doors/stairs/objects, local)' : 'Segmentation fallback (WallDetector)');
   } else {
     statuses.push('WallDetector active');
   }
@@ -592,8 +621,13 @@ function stopActiveSource() {
   els.video.srcObject = null;
   els.video.removeAttribute('src');
   state.sourceMode = 'idle';
+  state.cocoBusy = false;
   state.lastCocoPreds = [];
   state.lastDetections = [];
+  state.lastSpokenObstacleKey = '';
+  state.lastSpokenObstacleDist = null;
+  state.lastFeedbackSeverity = 'safe';
+  state.lastFeedbackTargetId = null;
   riskEngine.reset();
   wallDetector.reset();
   sceneSegmenter.reset();
@@ -709,18 +743,53 @@ function handleMediaUpload(file) {
   }
 }
 
-const STREET_NAV_CLASSES = new Set([
-  'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck',
-  'traffic light', 'fire hydrant', 'stop sign', 'parking meter',
-  'bench', 'chair', 'couch', 'potted plant', 'dining table',
-  'dog', 'suitcase', 'backpack'
+const HIGH_PRIORITY_VISION_CLASSES = new Set([
+  'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck', 'train',
+  'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'dog'
+]);
+
+const DAY_TO_DAY_OBJECT_CLASSES = new Set([
+  'bench', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet',
+  'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave',
+  'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase',
+  'scissors', 'teddy bear', 'hair drier', 'toothbrush', 'bottle', 'cup',
+  'wine glass', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple',
+  'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut',
+  'cake', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'cat', 'bird',
+  'sports ball', 'skateboard', 'tennis racket'
 ]);
 
 function filterCocoPredictions(preds) {
   return (preds || []).filter((p) => {
-    const threshold = STREET_NAV_CLASSES.has(p.class) ? 0.28 : 0.42;
+    const threshold = HIGH_PRIORITY_VISION_CLASSES.has(p.class)
+      ? 0.26
+      : DAY_TO_DAY_OBJECT_CLASSES.has(p.class)
+        ? 0.30
+        : 0.36;
     return p.score >= threshold;
   });
+}
+
+function boxIoU(a, b) {
+  const x0 = Math.max(a[0], b[0]);
+  const y0 = Math.max(a[1], b[1]);
+  const x1 = Math.min(a[0] + a[2], b[0] + b[2]);
+  const y1 = Math.min(a[1] + a[3], b[1] + b[3]);
+  const inter = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
+  if (inter <= 0) return 0;
+  const union = a[2] * a[3] + b[2] * b[3] - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function semanticCategory(label) {
+  if (label === 'person') return 'person';
+  if (label === 'car' || label === 'bus' || label === 'truck' || label === 'motorcycle' || label === 'bicycle') return 'vehicle';
+  if (label === 'chair' || label === 'bench' || label === 'couch' || label === 'stool' || label === 'ottoman') return 'seating';
+  if (label === 'dining table' || label === 'desk' || label === 'coffee table' || label === 'counter') return 'table';
+  if (label === 'tv' || label === 'monitor' || label === 'laptop') return 'screen';
+  if (label === 'bag' || label === 'backpack' || label === 'handbag' || label === 'suitcase') return 'bag';
+  if (label === 'cup' || label === 'bottle' || label === 'wine glass') return 'drinkware';
+  return label;
 }
 
 function mergeDetections(cocoPreds, segCtx, frameW, frameH) {
@@ -733,14 +802,18 @@ function mergeDetections(cocoPreds, segCtx, frameW, frameH) {
       const box = [nx * frameW, ny * frameH, nw * frameW, nh * frameH];
       const cx = box[0] + box[2] / 2;
       const cy = box[1] + box[3] / 2;
+      const itemCat = semanticCategory(item.class);
 
       const coveredByCoco = combined.some((c) => {
+        const iou = boxIoU(c.bbox, box);
+        if (iou >= 0.32) return true;
+        if (semanticCategory(c.class) !== itemCat) return false;
         const [bx, by, bw, bh] = c.bbox;
         const bcx = bx + bw / 2;
         const bcy = by + bh / 2;
         return (
-          Math.abs(cx - bcx) < Math.max(bw, box[2]) * 0.6 &&
-          Math.abs(cy - bcy) < Math.max(bh, box[3]) * 0.6
+          Math.abs(cx - bcx) < Math.max(bw, box[2]) * 0.65 &&
+          Math.abs(cy - bcy) < Math.max(bh, box[3]) * 0.65
         );
       });
       if (!coveredByCoco) {
@@ -755,7 +828,7 @@ async function processSingleImage() {
   ctx.drawImage(els.uploadedImg, 0, 0, els.canvas.width, els.canvas.height);
   let cocoPreds = [];
   if (state.cocoModel) {
-    const rawCoco = await state.cocoModel.detect(els.canvas, 15, 0.28);
+    const rawCoco = await state.cocoModel.detect(els.canvas, 20, 0.26);
     cocoPreds = filterCocoPredictions(rawCoco);
   }
   let segCtx = null;
@@ -814,7 +887,35 @@ function drawSimulatedCorridorFrame() {
   ];
 }
 
-async function loopFrame() {
+function runVisionCycle(now, segCtx) {
+  if (!state.cocoModel || state.cocoBusy || els.video.readyState < 2) return;
+  state.cocoBusy = true;
+  state.lastCocoInferAt = now;
+  state.cocoModel.detect(els.video, 20, 0.26)
+    .then((rawCoco) => {
+      if (state.sourceMode === 'idle' || state.sourceMode === 'image') return;
+      const cocoPreds = filterCocoPredictions(rawCoco);
+      state.lastCocoPreds = cocoPreds;
+      const latestSeg = sceneSegmenter.latestContext || segCtx;
+      const mergedObstacles = mergeDetections(cocoPreds, latestSeg, els.canvas.width, els.canvas.height);
+      const hazards = wallDetector.detect(els.video, els.canvas.width, els.canvas.height, mergedObstacles, { segCtx: latestSeg });
+      state.lastDetections = [...mergedObstacles, ...hazards];
+      if (wallDetector.viewBlocked && !state.paused && performance.now() - state.lastBlockedSpokenAt > 15000) {
+        state.lastBlockedSpokenAt = performance.now();
+        audioVoice.speak('Camera view is blocked or too dark. Hold the phone at chest height, facing forward.', {
+          priority: PRIORITY.STATUS,
+          channel: 'status',
+          minIntervalMs: 15000
+        });
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      state.cocoBusy = false;
+    });
+}
+
+function loopFrame() {
   if (state.sourceMode === 'idle' || state.sourceMode === 'image') return;
 
   const now = performance.now();
@@ -824,6 +925,7 @@ async function loopFrame() {
     state.lastDetections = drawSimulatedCorridorFrame();
     segCtx = {
       segmentationActive: true,
+      sceneEnvironment: 'indoor',
       zones: {
         Left: { walkableRatio: 0.35, lowerWalkableRatio: 0.4, wallRatio: 0, barrierRatio: 0.1, roadRatio: 0, doorRatio: 0, stairsRatio: 0 },
         Center: { walkableRatio: 0.45, lowerWalkableRatio: 0.5, wallRatio: 0, barrierRatio: 0.1, roadRatio: 0, doorRatio: 0, stairsRatio: 0 },
@@ -840,29 +942,12 @@ async function loopFrame() {
       ctx.drawImage(els.video, 0, 0, els.canvas.width, els.canvas.height);
     }
 
-    // Object detection schedule (~170ms)
-    if (now - state.lastCocoInferAt > 170) {
-      state.lastCocoInferAt = now;
-      let cocoPreds = state.lastCocoPreds;
-      if (state.cocoModel) {
-        const rawCoco = await state.cocoModel.detect(els.video, 15, 0.28);
-        cocoPreds = filterCocoPredictions(rawCoco);
-        state.lastCocoPreds = cocoPreds;
-      }
-      const mergedObstacles = mergeDetections(cocoPreds, segCtx, els.canvas.width, els.canvas.height);
-      const hazards = wallDetector.detect(els.video, els.canvas.width, els.canvas.height, mergedObstacles, { segCtx });
-      state.lastDetections = [...mergedObstacles, ...hazards];
-      if (wallDetector.viewBlocked && !state.paused && now - state.lastBlockedSpokenAt > 15000) {
-        state.lastBlockedSpokenAt = now;
-        audioVoice.speak('Camera view is blocked or too dark. Hold the phone at chest height, facing forward.', {
-          priority: PRIORITY.STATUS,
-          minIntervalMs: 15000
-        });
-      }
+    // Non-blocking object detection (~170ms) concurrent with semantic segmentation (~800ms)
+    if (now - state.lastCocoInferAt > 170 && !state.cocoBusy) {
+      runVisionCycle(now, segCtx);
     }
 
-    // Semantic segmentation schedule (~900ms) for mobile performance
-    if (settings.segmentationEnabled && sceneSegmenter.ready && !sceneSegmenter.busy && now - state.lastSegInferAt > 900) {
+    if (settings.segmentationEnabled && sceneSegmenter.ready && !sceneSegmenter.busy && now - state.lastSegInferAt > 800) {
       state.lastSegInferAt = now;
       sceneSegmenter.segment(els.video);
     }
@@ -942,7 +1027,7 @@ function applyDecisionOutput(decision, forceSpeak) {
 
   const objTags = decision.tracks
     .filter((t) => t.label !== 'wall')
-    .slice(0, 3)
+    .slice(0, 4)
     .map((t) => `${t.friendlyLabel} (${Math.round(t.distanceMeters)}m)`);
   const segTags = [];
   if (objTags.length) segTags.push(`Objects: ${objTags.join(', ')}`);
@@ -955,50 +1040,100 @@ function applyDecisionOutput(decision, forceSpeak) {
     : `Corridors — Left ${decision.corridors.Left}% | Center ${decision.corridors.Center}% | Right ${decision.corridors.Right}%`;
 
   const now = performance.now();
-  const topTargetId = decision.scanTarget ? decision.scanTarget.id : null;
+  const topTarget = decision.scanTarget || null;
+  const topTargetId = topTarget ? topTarget.id : null;
+  const topTargetDist = topTarget ? topTarget.distanceMeters : null;
+  const obstacleKey = `${decision.action}|${topTarget ? `${topTarget.label}|${topTarget.zone}` : 'none'}`;
   const actionChanged = decision.action !== state.lastSpokenAction;
+  const keyChanged = obstacleKey !== state.lastSpokenObstacleKey;
   const targetChanged = topTargetId !== null && topTargetId !== state.lastSpokenTargetId;
+  const movedCloser =
+    topTargetDist !== null &&
+    state.lastSpokenObstacleDist !== null &&
+    state.lastSpokenObstacleDist - topTargetDist >= 0.75;
+  const recentUserReply = now - state.lastUserCommandAt < 3500;
 
-  // Cooldown & Priority Voice System: only announce meaningful changes
+  // Cooldown & Priority Voice System: only announce relevant, high-priority changes
   if (decision.severity === 'danger') {
     state.safeSinceMs = 0;
     state.announcedSafeAfterHazard = false;
-    audioVoice.playFeedback('emergency');
-    const meaningfulChange = forceSpeak || actionChanged || state.lastSeverity !== 'danger';
+    if (state.lastFeedbackSeverity !== 'danger' || targetChanged || forceSpeak) {
+      audioVoice.playFeedback('emergency');
+      state.lastFeedbackSeverity = 'danger';
+      state.lastFeedbackTargetId = topTargetId;
+    } else {
+      audioVoice.playFeedback('emergency');
+    }
+
+    const meaningfulChange = forceSpeak || actionChanged || keyChanged || state.lastSeverity !== 'danger';
     const spoke = audioVoice.speak(spokenMsg, {
       priority: PRIORITY.EMERGENCY,
-      minIntervalMs: meaningfulChange ? 2500 : 6000,
+      channel: 'obstacle',
+      minIntervalMs: meaningfulChange ? 2200 : 6500,
       force: forceSpeak
     });
     if (spoke) {
       state.lastSpokenAction = decision.action;
       state.lastSpokenTargetId = topTargetId;
+      state.lastSpokenObstacleKey = obstacleKey;
+      state.lastSpokenObstacleDist = topTargetDist;
     }
   } else if (decision.severity === 'caution') {
     state.safeSinceMs = 0;
     state.announcedSafeAfterHazard = false;
-    audioVoice.playFeedback('moderate');
-    const meaningfulChange = forceSpeak || actionChanged || targetChanged || state.lastSeverity === 'safe';
-    if (meaningfulChange || now - audioVoice.lastSpokenAt > 9000) {
+
+    const meaningfulChange = forceSpeak || actionChanged || keyChanged || targetChanged || movedCloser || state.lastSeverity === 'safe';
+    if (meaningfulChange && (state.lastFeedbackSeverity === 'safe' || targetChanged)) {
+      audioVoice.playFeedback('moderate');
+      state.lastFeedbackSeverity = 'caution';
+      state.lastFeedbackTargetId = topTargetId;
+    }
+
+    const isCenterNotice = decision.action !== 'CAUTION';
+    if (!recentUserReply && (meaningfulChange || (isCenterNotice && now - audioVoice.lastSpokenAt > 12000))) {
       const spoke = audioVoice.speak(spokenMsg, {
-        priority: PRIORITY.OBSTACLE,
-        minIntervalMs: meaningfulChange ? 4500 : 9000,
+        priority: decision.priority === 'high' ? PRIORITY.DESCRIPTION : PRIORITY.OBSTACLE,
+        channel: 'obstacle',
+        minIntervalMs: meaningfulChange ? 5000 : 12000,
         force: forceSpeak
       });
       if (spoke) {
         state.lastSpokenAction = decision.action;
         state.lastSpokenTargetId = topTargetId;
+        state.lastSpokenObstacleKey = obstacleKey;
+        state.lastSpokenObstacleDist = topTargetDist;
       }
     }
   } else {
-    // Stay quiet when safe (keep alerts strictly under one short sentence when needed)
+    state.lastFeedbackSeverity = 'safe';
+    state.lastFeedbackTargetId = null;
     if (!state.safeSinceMs) state.safeSinceMs = now;
     if (!state.announcedSafeAfterHazard && now - state.safeSinceMs > 1500) {
       state.announcedSafeAfterHazard = true;
       state.lastSpokenAction = 'CONTINUE';
       state.lastSpokenTargetId = null;
+      state.lastSpokenObstacleKey = '';
+      state.lastSpokenObstacleDist = null;
     }
   }
+
+  // Drain any turn/arrival prompt that was deferred during emergency danger
+  if (
+    decision.severity !== 'danger' &&
+    state.pendingNavPrompt &&
+    !audioVoice.isSpeaking &&
+    Date.now() - state.pendingNavPrompt.createdAt < 12000
+  ) {
+    const pending = state.pendingNavPrompt;
+    state.pendingNavPrompt = null;
+    audioVoice.speak(pending.text, {
+      priority: PRIORITY.NAVIGATION,
+      channel: 'navigation',
+      minIntervalMs: 1200,
+      force: true
+    });
+  }
+
   state.lastSeverity = decision.severity;
 }
 
@@ -1017,7 +1152,8 @@ function renderGeocodeChoices(choices) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'geocode-item';
-    btn.textContent = `Option ${idx + 1}: ${item.name}`;
+    const distTag = Number.isFinite(item.distanceMeters) ? ` (${item.distanceMeters}m)` : '';
+    btn.textContent = `Option ${idx + 1}: ${item.shortName}${distTag} — ${item.name}`;
     btn.addEventListener('click', () => {
       state.pendingDialogue = null;
       els.geocodeChoices.hidden = true;
@@ -1045,6 +1181,8 @@ function handleDirectionUpdate(alignment) {
   const mins = Math.max(1, Math.round(alignment.distMeters / 72));
   els.routeMetaText.textContent = `${info.destination.shortName} • ~${alignment.distMeters}m (~${mins} min)`;
 
+  if (state.paused) return;
+
   const now = performance.now();
   const changed = alignment.status !== state.lastDirectionStatus;
   if (changed) {
@@ -1060,29 +1198,69 @@ function handleDirectionUpdate(alignment) {
     state.pendingDirSince = now;
   }
 
-  const repeatMs = alignment.status === 'ON_TRACK' ? 30000 : 8000;
-  // Navigation instructions never interrupt urgent obstacle warnings
+  const obstacleSev = riskEngine.latestDecision?.severity || 'safe';
+  if (obstacleSev === 'danger') return;
+
+  // Do not contradict active obstacle avoidance ("Keep left/right") with routine straight/bear prompts
+  const isRoutineAlignment = alignment.status === 'ON_TRACK' || alignment.status === 'BEAR_LEFT' || alignment.status === 'BEAR_RIGHT';
+  if (obstacleSev === 'caution' && isRoutineAlignment) return;
+  if (now - state.lastUserCommandAt < 3500 && isRoutineAlignment) return;
+
+  const lastObstacleSpeech = audioVoice._lastSpokenByChannel.get('obstacle') || 0;
+  if (alignment.status === 'ON_TRACK' && now - lastObstacleSpeech < 6000) return;
+
+  const repeatMs = alignment.status === 'ON_TRACK' ? 35000 : 10000;
   if (
     alignment.status !== 'CARDINAL' &&
-    (changed || now - state.lastDirectionSpokenAt > repeatMs) &&
-    (!riskEngine.latestDecision || riskEngine.latestDecision.severity !== 'danger')
+    (changed || now - state.lastDirectionSpokenAt > repeatMs)
   ) {
     state.lastDirectionStatus = alignment.status;
     state.lastDirectionSpokenAt = now;
     audioVoice.speak(alignment.spokenPrompt, {
       priority: PRIORITY.NAVIGATION,
-      minIntervalMs: 3000
+      channel: 'navigation',
+      minIntervalMs: 3500
     });
   }
 }
 
 function handleApproachingTurn(turnInfo) {
-  if (!turnInfo || (riskEngine.latestDecision && riskEngine.latestDecision.severity === 'danger')) return;
+  if (!turnInfo || state.paused) return;
   els.nextTurnText.textContent = turnInfo.spokenPrompt;
+  if (riskEngine.latestDecision && riskEngine.latestDecision.severity === 'danger') {
+    state.pendingNavPrompt = { text: turnInfo.spokenPrompt, createdAt: Date.now() };
+    return;
+  }
   audioVoice.speak(turnInfo.spokenPrompt, {
     priority: PRIORITY.NAVIGATION,
-    minIntervalMs: 3000
+    channel: 'navigation',
+    minIntervalMs: 2500
   });
+}
+
+function handleArrived(info) {
+  if (!info) return;
+  const place = info.destination?.shortName || 'your destination';
+  const msg = `You have arrived at ${place}.`;
+  els.nextTurnText.textContent = msg;
+  if (state.paused) return;
+  if (riskEngine.latestDecision && riskEngine.latestDecision.severity === 'danger') {
+    state.pendingNavPrompt = { text: msg, createdAt: Date.now() };
+    return;
+  }
+  audioVoice.speak(msg, { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true });
+}
+
+function handleRerouting(info) {
+  if (!info || state.paused) return;
+  els.nextTurnText.textContent = 'Off route — recalculating walking directions...';
+  if (!riskEngine.latestDecision || riskEngine.latestDecision.severity !== 'danger') {
+    audioVoice.speak('Off route. Recalculating walking directions.', {
+      priority: PRIORITY.NAVIGATION,
+      channel: 'navigation',
+      minIntervalMs: 4000
+    });
+  }
 }
 
 function handleRouteUpdate(info) {
@@ -1091,6 +1269,7 @@ function handleRouteUpdate(info) {
   if (!info) {
     state.lastDirectionStatus = null;
     state.pendingDirStatus = null;
+    state.pendingNavPrompt = null;
     els.nextTurnText.textContent = 'No active route';
     els.routeMetaText.textContent = `Say "${settings.nickname || 'Milo'}, navigate to hospital"`;
     els.prevStepBtn.disabled = true;
@@ -1102,32 +1281,40 @@ function handleRouteUpdate(info) {
   const alignment = navManager.getDirectionAlignment();
   const mins = Math.max(1, Math.round(info.route.durationSeconds / 60));
   const weakGpsNote = navManager.origin?.isWeak ? ' GPS signal is weak.' : '';
+  const stepText = String(info.step?.instruction || '').replace(/\.+$/, '');
 
-  els.nextTurnText.textContent = alignment ? alignment.spokenPrompt : info.step.instruction;
+  els.nextTurnText.textContent = info.stepIndex === 0 && alignment
+    ? alignment.spokenPrompt
+    : stepText || (alignment ? alignment.spokenPrompt : '');
   els.routeMetaText.textContent = `${info.destination.shortName} • ~${info.route.distanceMeters}m (~${mins} min)${info.route.isApproximate ? ' (Approximate)' : ''}`;
   els.prevStepBtn.disabled = info.stepIndex <= 0;
   els.nextStepBtn.disabled = info.stepIndex >= info.totalSteps - 1;
 
+  if (state.paused) return;
+
   const place = info.destination.shortName;
   const dist = Math.round(info.route.distanceMeters);
-  const rawFirst = alignment ? alignment.spokenPrompt : info.step.instruction;
-  const firstInstruction = String(rawFirst || '').replace(/\.+$/, '');
+  const firstInstruction = String((alignment ? alignment.spokenPrompt : stepText) || '').replace(/\.+$/, '');
   const spoken = info.stepIndex === 0
-    ? `Route ready. ${place} is ${dist} meters away, about ${mins} minutes. ${firstInstruction}.${weakGpsNote}`
-    : `${firstInstruction}.${weakGpsNote}`;
+    ? info.isReroute
+      ? `Updated route. ${firstInstruction}.${weakGpsNote}`
+      : `Route ready. ${place} is ${dist} meters away, about ${mins} minutes. ${firstInstruction}.${weakGpsNote}`
+    : `${stepText || firstInstruction}.${weakGpsNote}`;
 
   if (!riskEngine.latestDecision || riskEngine.latestDecision.severity !== 'danger') {
-    audioVoice.speak(spoken, { priority: PRIORITY.NAVIGATION, minIntervalMs: 1200, force: true });
+    audioVoice.speak(spoken, { priority: PRIORITY.NAVIGATION, channel: 'navigation', minIntervalMs: 1200, force: true });
+  } else {
+    state.pendingNavPrompt = { text: spoken, createdAt: Date.now() };
   }
 }
 
-async function interactiveNavigateSearch(query) {
+async function interactiveNavigateSearch(query, { isNearest = false } = {}) {
   // Automatically activate camera-based obstacle monitoring alongside GPS navigation (Part 3)
   if (state.sourceMode === 'idle') {
     await startCamera({ quietError: true });
   }
 
-  audioVoice.speak(`Searching for ${query}.`, { priority: PRIORITY.NAVIGATION, force: true });
+  audioVoice.speak(`Searching for ${query}.`, { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true });
   const searchRes = await navManager.searchCandidates(query);
 
   if (!searchRes.ok) {
@@ -1136,40 +1323,64 @@ async function interactiveNavigateSearch(query) {
         searchRes.permissionDenied
           ? 'Location permission is required for GPS navigation. Camera obstacle alerts remain active.'
           : 'GPS is unavailable right now. Camera obstacle alerts remain active.',
-        { priority: PRIORITY.NAVIGATION, force: true }
+        { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true }
       );
       return;
     }
     audioVoice.speak(
       'Destination search is unavailable offline. Camera obstacle detection continues offline.',
-      { priority: PRIORITY.NAVIGATION, force: true }
+      { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true }
     );
     return;
   }
 
   const candidates = searchRes.results;
   if (candidates.length === 0) {
+    state.pendingDialogue = { type: 'ASK_DESTINATION', createdAt: Date.now() };
+    audioVoice.armFollowUp(20000);
     audioVoice.speak(`I could not find ${query}. Say another destination.`, {
       priority: PRIORITY.NAVIGATION,
-      force: true
+      channel: 'navigation',
+      force: true,
+      onDone: () => audioVoice.armFollowUp(20000)
     });
-    state.pendingDialogue = { type: 'ASK_DESTINATION' };
     return;
   }
 
-  if (candidates.length === 1) {
-    state.pendingDialogue = null;
-    renderGeocodeChoices([]);
-    await navManager.routeTo(candidates[0]);
+  const first = candidates[0];
+  const second = candidates[1];
+  const clearlyClosest =
+    candidates.length === 1 ||
+    isNearest ||
+    (Number.isFinite(first?.distanceMeters) &&
+      Number.isFinite(second?.distanceMeters) &&
+      first.distanceMeters <= 450 &&
+      second.distanceMeters >= first.distanceMeters * 2.2);
+
+  if (clearlyClosest) {
+    state.pendingDialogue = candidates.length > 1
+      ? { type: 'CHOOSE_DESTINATION', options: candidates, createdAt: Date.now() }
+      : null;
+    renderGeocodeChoices(candidates.length > 1 ? candidates : []);
+    await navManager.routeTo(first);
     return;
   }
 
   renderGeocodeChoices(candidates);
-  state.pendingDialogue = { type: 'CHOOSE_DESTINATION', options: candidates };
-  const promptParts = candidates.map((c, idx) => `Option ${idx + 1}: ${c.shortName}`);
+  state.pendingDialogue = { type: 'CHOOSE_DESTINATION', options: candidates, createdAt: Date.now() };
+  const promptParts = candidates.map((c, idx) => {
+    const distPart = Number.isFinite(c.distanceMeters) ? `, ${c.distanceMeters} meters` : '';
+    return `Option ${idx + 1}: ${c.shortName}${distPart}`;
+  });
+  audioVoice.armFollowUp(20000);
   audioVoice.speak(
-    `I found ${candidates.length} places. ${promptParts.join('. ')}. Say your nickname followed by option 1, option 2, or nearest.`,
-    { priority: PRIORITY.NAVIGATION, force: true }
+    `Found ${candidates.length} places. ${promptParts.join('. ')}. Say option 1, option 2, or nearest.`,
+    {
+      priority: PRIORITY.NAVIGATION,
+      channel: 'navigation',
+      force: true,
+      onDone: () => audioVoice.armFollowUp(20000)
+    }
   );
 }
 
@@ -1177,13 +1388,17 @@ function tryResolveChoiceFromCommand(cmdText) {
   if (!state.pendingDialogue || state.pendingDialogue.type !== 'CHOOSE_DESTINATION') {
     return false;
   }
+  if (state.pendingDialogue.createdAt && Date.now() - state.pendingDialogue.createdAt > 60000) {
+    state.pendingDialogue = null;
+    return false;
+  }
   const lower = cmdText.toLowerCase();
   const opts = state.pendingDialogue.options;
 
-  if (/\b(cancel|stop|never mind)\b/.test(lower)) {
+  if (/\b(cancel|never mind)\b/.test(lower)) {
     state.pendingDialogue = null;
     renderGeocodeChoices([]);
-    audioVoice.speak('Destination selection cancelled.', { priority: PRIORITY.NAVIGATION, force: true });
+    audioVoice.speak('Destination selection cancelled.', { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true });
     return true;
   }
 
@@ -1191,6 +1406,9 @@ function tryResolveChoiceFromCommand(cmdText) {
   if (/\b(nearest|closest|1|one|first|option 1|option one)\b/.test(lower)) idx = 0;
   else if (/\b(2|two|second|option 2|option two)\b/.test(lower)) idx = 1;
   else if (/\b(3|three|third|option 3|option three)\b/.test(lower)) idx = 2;
+  else {
+    idx = opts.findIndex((o) => o.shortName && lower.includes(o.shortName.toLowerCase()));
+  }
 
   if (idx >= 0 && idx < opts.length) {
     const chosen = opts[idx];
@@ -1204,6 +1422,7 @@ function tryResolveChoiceFromCommand(cmdText) {
 
 async function handleVoiceCommand(cmdInput) {
   setAppState(AppState.PROCESSING);
+  state.lastUserCommandAt = performance.now();
   try {
     const altList = Array.isArray(cmdInput) ? cmdInput : [cmdInput];
     for (const alt of altList) {
@@ -1219,13 +1438,21 @@ async function handleVoiceCommand(cmdInput) {
 
     if (state.pendingDialogue?.type === 'ASK_DESTINATION' && (intent.type === 'NAVIGATE' || intent.type === 'UNKNOWN')) {
       const place = intent.type === 'NAVIGATE' ? intent.query : intent.raw;
+      const isNearest = Boolean(intent.isNearest);
       state.pendingDialogue = null;
       audioVoice.playEarcon('understood');
-      await interactiveNavigateSearch(place);
+      await interactiveNavigateSearch(place, { isNearest });
       return;
     }
 
-    if (intent.type !== 'START_NAV') {
+    // Preserve pending destination choice if user asks an environment safety question
+    const keepPendingDialogue =
+      intent.type === 'START_NAV' ||
+      intent.type === 'YES_NO' ||
+      intent.type === 'DESCRIBE_SURROUNDINGS' ||
+      intent.type === 'WHAT_ON_SIDE' ||
+      intent.type === 'OBSTACLE_DISTANCE';
+    if (!keepPendingDialogue) {
       state.pendingDialogue = null;
     }
 
@@ -1243,6 +1470,7 @@ async function handleVoiceCommand(cmdInput) {
         syncSettingsUI();
         audioVoice.speak(intent.delta > 0 ? 'Speaking faster.' : 'Speaking slower.', {
           priority: PRIORITY.STATUS,
+          channel: 'response',
           force: true
         });
         break;
@@ -1259,8 +1487,8 @@ async function handleVoiceCommand(cmdInput) {
         break;
       case 'HELP':
         audioVoice.speak(
-          'Say start walking, describe surroundings, is it clear, navigate to a place, check direction, slower, faster, or stop.',
-          { priority: PRIORITY.DESCRIPTION, force: true }
+          'Say start walking, describe surroundings, is it clear, navigate to a place, where am I, check direction, slower, faster, or stop.',
+          { priority: PRIORITY.DESCRIPTION, channel: 'response', force: true }
         );
         break;
       case 'SET_LANG':
@@ -1269,7 +1497,7 @@ async function handleVoiceCommand(cmdInput) {
         await refreshSpeechDisclosure();
         audioVoice.speak(
           intent.lang === 'kn-IN' ? 'ಕನ್ನಡ ಭಾಷೆ ಆಯ್ಕೆಯಾಗಿದೆ.' : 'English language selected.',
-          { priority: PRIORITY.DESCRIPTION, force: true }
+          { priority: PRIORITY.DESCRIPTION, channel: 'response', force: true }
         );
         break;
       case 'STOP_SPEAKING':
@@ -1280,15 +1508,15 @@ async function handleVoiceCommand(cmdInput) {
         break;
       case 'HIDE_PREVIEW':
         setPreviewVisible(false);
-        audioVoice.speak('Camera preview hidden.', { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak('Camera preview hidden.', { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'SHOW_PREVIEW':
         setPreviewVisible(true);
-        audioVoice.speak('Camera preview shown.', { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak('Camera preview shown.', { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'THEME':
         applyTheme(intent.theme);
-        audioVoice.speak(`${intent.theme} theme enabled.`, { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak(`${intent.theme} theme enabled.`, { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'START_WALKING': {
         const started = await startCamera({ quietError: true });
@@ -1298,76 +1526,111 @@ async function handleVoiceCommand(cmdInput) {
           started
             ? 'Obstacle monitoring started. Keep using your cane.'
             : 'Camera is unavailable. You can say start simulation.',
-          { priority: PRIORITY.STATUS, force: true }
+          { priority: PRIORITY.STATUS, channel: 'response', force: true }
         );
         break;
       }
       case 'STOP_CAMERA':
         stopActiveSource();
-        audioVoice.speak('Camera stopped.', { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak('Camera stopped.', { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'START_SIM':
         if (state.sourceMode !== 'sim') startDemoSimulation();
-        audioVoice.speak('Simulation started.', { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak('Simulation started.', { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'STOP_SIM':
         stopActiveSource();
-        audioVoice.speak('Simulation stopped.', { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak('Simulation stopped.', { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'DESCRIBE_SURROUNDINGS':
         audioVoice.speak(riskEngine.describeScene(camActive, isKannada), {
           priority: PRIORITY.DESCRIPTION,
+          channel: 'response',
           force: true
         });
         break;
       case 'WHAT_ON_SIDE':
         audioVoice.speak(riskEngine.describeSide(intent.side, camActive), {
           priority: PRIORITY.DESCRIPTION,
+          channel: 'response',
           force: true
         });
         break;
       case 'OBSTACLE_DISTANCE':
         audioVoice.speak(riskEngine.answerObstacleDistance(camActive), {
           priority: PRIORITY.DESCRIPTION,
+          channel: 'response',
           force: true
         });
         break;
       case 'YES_NO':
         audioVoice.speak(riskEngine.answerYesNoQuestion(intent.question, camActive, isKannada), {
           priority: PRIORITY.DESCRIPTION,
+          channel: 'response',
           force: true
         });
         break;
+      case 'WHERE_AM_I': {
+        const rev = await navManager.reverseLookupCurrentLocation();
+        if (!rev.ok) {
+          audioVoice.speak(
+            rev.needsGps
+              ? 'GPS location is unavailable right now.'
+              : 'Street address lookup is unavailable offline, but GPS coordinates are active.',
+            { priority: PRIORITY.NAVIGATION, channel: 'response', force: true }
+          );
+        } else {
+          const parts = [rev.street, rev.area].filter(Boolean);
+          const placeStr = parts.length ? parts.join(', ') : (rev.displayName.split(',').slice(0, 2).join(',') || 'your current GPS fix');
+          audioVoice.speak(`You are on ${placeStr}.`, {
+            priority: PRIORITY.NAVIGATION,
+            channel: 'response',
+            force: true
+          });
+        }
+        break;
+      }
       case 'CHECK_DIRECTION': {
         const alignment = navManager.getDirectionAlignment();
         if (!alignment) {
           audioVoice.speak('No active destination. Say navigate to a place first.', {
             priority: PRIORITY.NAVIGATION,
+            channel: 'response',
             force: true
           });
         } else if (alignment.isRightDirection === true) {
           audioVoice.speak(`Yes, you are moving in the right direction. ${alignment.distMeters} meters left.`, {
             priority: PRIORITY.NAVIGATION,
+            channel: 'response',
             force: true
           });
         } else {
-          audioVoice.speak(alignment.spokenPrompt, { priority: PRIORITY.NAVIGATION, force: true });
+          audioVoice.speak(alignment.spokenPrompt, { priority: PRIORITY.NAVIGATION, channel: 'response', force: true });
         }
         break;
       }
       case 'START_NAV':
-        state.pendingDialogue = { type: 'ASK_DESTINATION' };
-        audioVoice.speak('Where would you like to go?', { priority: PRIORITY.NAVIGATION, force: true });
+        state.pendingDialogue = { type: 'ASK_DESTINATION', createdAt: Date.now() };
+        audioVoice.armFollowUp(20000);
+        audioVoice.speak('Where would you like to go?', {
+          priority: PRIORITY.NAVIGATION,
+          channel: 'response',
+          force: true,
+          onDone: () => audioVoice.armFollowUp(20000)
+        });
         break;
       case 'WHERE_TO_GO': {
         const alignment = navManager.getDirectionAlignment();
         if (alignment) {
-          audioVoice.speak(alignment.spokenPrompt, { priority: PRIORITY.NAVIGATION, force: true });
+          audioVoice.speak(alignment.spokenPrompt, { priority: PRIORITY.NAVIGATION, channel: 'response', force: true });
         } else {
-          state.pendingDialogue = { type: 'ASK_DESTINATION' };
+          state.pendingDialogue = { type: 'ASK_DESTINATION', createdAt: Date.now() };
+          audioVoice.armFollowUp(20000);
           audioVoice.speak('No active route. Where would you like to go?', {
             priority: PRIORITY.NAVIGATION,
-            force: true
+            channel: 'response',
+            force: true,
+            onDone: () => audioVoice.armFollowUp(20000)
           });
         }
         break;
@@ -1375,45 +1638,45 @@ async function handleVoiceCommand(cmdInput) {
       case 'HOW_FAR': {
         const rem = navManager.getRemainingSummary();
         if (!rem) {
-          audioVoice.speak('No active destination right now.', { priority: PRIORITY.NAVIGATION, force: true });
+          audioVoice.speak('No active destination right now.', { priority: PRIORITY.NAVIGATION, channel: 'response', force: true });
         } else {
           audioVoice.speak(
             `About ${rem.remainingMeters} meters left to ${rem.destinationName}, around ${rem.remainingMinutes} minutes walking.`,
-            { priority: PRIORITY.NAVIGATION, force: true }
+            { priority: PRIORITY.NAVIGATION, channel: 'response', force: true }
           );
         }
         break;
       }
       case 'NEXT_STEP':
         if (!state.activeRouteInfo) {
-          audioVoice.speak('No active route.', { priority: PRIORITY.NAVIGATION, force: true });
+          audioVoice.speak('No active route.', { priority: PRIORITY.NAVIGATION, channel: 'response', force: true });
         } else if (navManager.currentStepIndex >= navManager.route.steps.length - 1) {
-          audioVoice.speak('You are approaching your destination.', { priority: PRIORITY.NAVIGATION, force: true });
+          audioVoice.speak('You are approaching your destination.', { priority: PRIORITY.NAVIGATION, channel: 'response', force: true });
         } else {
           navManager.nextStep();
         }
         break;
       case 'PREV_STEP':
         if (!state.activeRouteInfo) {
-          audioVoice.speak('No active route.', { priority: PRIORITY.NAVIGATION, force: true });
+          audioVoice.speak('No active route.', { priority: PRIORITY.NAVIGATION, channel: 'response', force: true });
         } else {
           navManager.prevStep();
         }
         break;
       case 'PAUSE_NAV':
         state.paused = true;
-        audioVoice.speak('Navigation and alerts paused.', { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak('Navigation and alerts paused.', { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'RESUME_NAV':
         state.paused = false;
-        audioVoice.speak('Navigation and alerts resumed.', { priority: PRIORITY.STATUS, force: true });
+        audioVoice.speak('Navigation and alerts resumed.', { priority: PRIORITY.STATUS, channel: 'response', force: true });
         break;
       case 'CLEAR_ROUTE':
         navManager.clearRoute();
-        audioVoice.speak('Navigation cancelled.', { priority: PRIORITY.NAVIGATION, force: true });
+        audioVoice.speak('Navigation cancelled.', { priority: PRIORITY.NAVIGATION, channel: 'response', force: true });
         break;
       case 'NAVIGATE':
-        await interactiveNavigateSearch(intent.query);
+        await interactiveNavigateSearch(intent.query, { isNearest: Boolean(intent.isNearest) });
         break;
       default: {
         const wordCount = String(intent.raw || '').trim().split(/\s+/).filter(Boolean).length;
@@ -1424,6 +1687,7 @@ async function handleVoiceCommand(cmdInput) {
         audioVoice.playEarcon('error');
         audioVoice.speak("Sorry, I didn't catch that. Say help to hear what you can say.", {
           priority: PRIORITY.DESCRIPTION,
+          channel: 'response',
           force: true
         });
       }
@@ -1692,6 +1956,7 @@ if ('serviceWorker' in navigator) {
 applyTheme(settings.theme);
 syncSettingsUI();
 updateNetworkBadge();
+audioVoice.refreshSpeechCapability();
 refreshSpeechDisclosure();
 loadAiModels();
 

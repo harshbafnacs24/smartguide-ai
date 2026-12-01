@@ -2,7 +2,7 @@
 // Caches app shell, local AI libraries, and local model weights for offline obstacle detection.
 // Online-only APIs (/api/geocode, /api/route) are never falsely cached as live results.
 
-const CACHE_NAME = 'smartguide-offline-v8';
+const CACHE_NAME = 'smartguide-offline-v10';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
