@@ -1,7 +1,8 @@
-import { loadSettings, saveSettings, sanitizeNickname } from './storageSettings.js';
+import { loadSettings, saveSettings, sanitizeNickname, sanitizePhoneNumber, sanitizeContactName } from './storageSettings.js';
 import { extractNicknameCandidate, checkLocalSpeechSupport, installLocalSpeechPack } from './wakeWord.js';
 import { AudioVoiceManager, PRIORITY, parseVoiceIntent, parseBestIntent } from './audioVoice.js';
 import { RiskEngine } from './riskEngine.js';
+import { MotionDetector } from './motionDetector.js';
 import { WallDetector } from './wallDetector.js';
 import { SceneSegmenter } from './sceneSegmentation.js';
 import { GlobalNavigationManager } from './navigation.js';
@@ -35,12 +36,17 @@ const els = {
   permMicStatus: document.getElementById('permMicStatus'),
   permCamStatus: document.getElementById('permCamStatus'),
   permLocStatus: document.getElementById('permLocStatus'),
+  permCallStatus: document.getElementById('permCallStatus'),
   requestPermsBtn: document.getElementById('requestPermsBtn'),
   installSpeechPackBtn: document.getElementById('installSpeechPackBtn'),
   setupOnlineSpeechCheck: document.getElementById('setupOnlineSpeechCheck'),
   voiceNicknameBtn: document.getElementById('voiceNicknameBtn'),
   nicknameInput: document.getElementById('nicknameInput'),
   confirmNicknameBtn: document.getElementById('confirmNicknameBtn'),
+  setupEmergencyNameInput: document.getElementById('setupEmergencyNameInput'),
+  setupEmergencyPhoneInput: document.getElementById('setupEmergencyPhoneInput'),
+  setupAllowCallCheck: document.getElementById('setupAllowCallCheck'),
+  saveSetupEmergencyBtn: document.getElementById('saveSetupEmergencyBtn'),
 
   settingsPanel: document.getElementById('settingsPanel'),
   closeSettingsBtn: document.getElementById('closeSettingsBtn'),
@@ -49,10 +55,15 @@ const els = {
   vibrationToggle: document.getElementById('vibrationToggle'),
   segmentationToggle: document.getElementById('segmentationToggle'),
   onlineSpeechToggle: document.getElementById('onlineSpeechToggle'),
+  allowEmergencyCallToggle: document.getElementById('allowEmergencyCallToggle'),
+  settingsEmergencyNameInput: document.getElementById('settingsEmergencyNameInput'),
+  settingsEmergencyPhoneInput: document.getElementById('settingsEmergencyPhoneInput'),
+  saveSettingsEmergencyBtn: document.getElementById('saveSettingsEmergencyBtn'),
   languageSelect: document.getElementById('languageSelect'),
   reopenSetupBtn: document.getElementById('reopenSetupBtn'),
 
   appStateBadge: document.getElementById('appStateBadge'),
+  motionBadge: document.getElementById('motionBadge'),
   nicknameBadge: document.getElementById('nicknameBadge'),
   speechModeBadge: document.getElementById('speechModeBadge'),
   networkBadge: document.getElementById('networkBadge'),
@@ -108,6 +119,7 @@ const els = {
 
 const ctx = els.canvas.getContext('2d');
 const riskEngine = new RiskEngine();
+const motionDetector = new MotionDetector();
 const wallDetector = new WallDetector();
 const sceneSegmenter = new SceneSegmenter();
 
@@ -127,9 +139,14 @@ const state = {
 
   lastCocoInferAt: 0,
   lastSegInferAt: 0,
+  lastSimInferAt: 0,
   lastCocoPreds: [],
   lastDetections: [],
   simPhase: 0,
+  isSearchingRoute: false,
+  routeStartedAt: 0,
+  routeAnnounceUntilMs: 0,
+  motionPermRequested: false,
 
   activeRouteInfo: null,
   pendingDialogue: null, // null | { type: 'ASK_DESTINATION' } | { type: 'CHOOSE_DESTINATION', options, createdAt }
@@ -155,6 +172,15 @@ const state = {
   safeSinceMs: 0,
   announcedSafeAfterHazard: true
 };
+
+function ensureMotionPermissionFromGesture() {
+  if (state.motionPermRequested) return;
+  state.motionPermRequested = true;
+  // Must be triggered synchronously inside a direct user tap handler on iOS Safari/Chrome
+  motionDetector.requestPermission().then((res) => {
+    if (res === 'denied') state.motionPermRequested = false;
+  });
+}
 
 function setAppState(nextState) {
   state.appState = nextState;
@@ -249,6 +275,23 @@ function syncSettingsUI() {
   els.languageSelect.value = settings.language;
   els.setupLanguageSelect.value = settings.language;
   els.nicknameBadge.textContent = settings.nickname || 'Not Set';
+
+  if (els.setupEmergencyNameInput) els.setupEmergencyNameInput.value = settings.emergencyContactName || '';
+  if (els.setupEmergencyPhoneInput) els.setupEmergencyPhoneInput.value = settings.emergencyContactPhone || '';
+  if (els.setupAllowCallCheck) els.setupAllowCallCheck.checked = Boolean(settings.allowEmergencyCall);
+  if (els.settingsEmergencyNameInput) els.settingsEmergencyNameInput.value = settings.emergencyContactName || '';
+  if (els.settingsEmergencyPhoneInput) els.settingsEmergencyPhoneInput.value = settings.emergencyContactPhone || '';
+  if (els.allowEmergencyCallToggle) els.allowEmergencyCallToggle.checked = Boolean(settings.allowEmergencyCall);
+  if (els.permCallStatus) {
+    if (settings.allowEmergencyCall && settings.emergencyContactPhone) {
+      const who = settings.emergencyContactName ? `${settings.emergencyContactName}: ` : '';
+      els.permCallStatus.textContent = `Allowed (${who}${settings.emergencyContactPhone})`;
+    } else if (settings.emergencyContactPhone) {
+      els.permCallStatus.textContent = `Saved (${settings.emergencyContactPhone}) — permission off`;
+    } else {
+      els.permCallStatus.textContent = 'Not configured';
+    }
+  }
 
   audioVoice.configure({
     nickname: settings.nickname,
@@ -364,7 +407,8 @@ async function requestAllPermissionsAccessible() {
     els.permCamStatus.textContent = 'Unavailable (requires HTTPS or localhost)';
   }
 
-  // 3. Location
+  // 3. Location & Motion sensors (for stationary vs walking gating on iOS)
+  await motionDetector.requestPermission();
   const gpsRes = await navManager.requestLiveGps();
   els.permLocStatus.textContent = gpsRes.ok
     ? `Granted (±${gpsRes.origin.accuracyMeters}m)`
@@ -516,10 +560,16 @@ async function finalizeNickname(rawName) {
   const onlineConsent = settings.allowOnlineSpeech !== null
     ? Boolean(settings.allowOnlineSpeech)
     : Boolean(els.setupOnlineSpeechCheck.checked);
+  const setupPhone = sanitizePhoneNumber(els.setupEmergencyPhoneInput?.value || settings.emergencyContactPhone);
+  const setupContactName = sanitizeContactName(els.setupEmergencyNameInput?.value || settings.emergencyContactName);
+  const setupAllowCall = Boolean(els.setupAllowCallCheck?.checked) && Boolean(setupPhone);
   settings = saveSettings({
     nickname: nick,
     setupCompleted: true,
-    allowOnlineSpeech: onlineConsent
+    allowOnlineSpeech: onlineConsent,
+    emergencyContactName: setupContactName,
+    emergencyContactPhone: setupPhone,
+    allowEmergencyCall: setupAllowCall
   });
   els.setupSection.hidden = true;
   syncSettingsUI();
@@ -629,8 +679,10 @@ function stopActiveSource() {
   state.lastFeedbackSeverity = 'safe';
   state.lastFeedbackTargetId = null;
   riskEngine.reset();
+  motionDetector.reset();
   wallDetector.reset();
   sceneSegmenter.reset();
+  if (els.motionBadge) els.motionBadge.textContent = 'Stationary';
   els.stopCamBtn.disabled = true;
   els.simToggleBtn.textContent = '🧪 Demo Sim';
   els.sceneSummaryLine.textContent = 'Scene: Camera stopped.';
@@ -658,6 +710,7 @@ async function startCamera({ quietError = false } = {}) {
       return false;
     }
 
+    await motionDetector.requestPermission();
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 480 }, height: { ideal: 360 } },
       audio: false
@@ -743,30 +796,35 @@ function handleMediaUpload(file) {
   }
 }
 
-const HIGH_PRIORITY_VISION_CLASSES = new Set([
-  'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck', 'train',
-  'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'dog'
+// Only track high-confidence, genuine navigation threats & floor obstacles (eliminates microwave/cup/book clutter)
+const DYNAMIC_THREAT_VISION_CLASSES = new Set([
+  'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck', 'train', 'dog'
 ]);
 
-const DAY_TO_DAY_OBJECT_CLASSES = new Set([
-  'bench', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet',
-  'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave',
-  'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase',
-  'scissors', 'teddy bear', 'hair drier', 'toothbrush', 'bottle', 'cup',
-  'wine glass', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple',
-  'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut',
-  'cake', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'cat', 'bird',
-  'sports ball', 'skateboard', 'tennis racket'
+const STATIC_OBSTACLE_VISION_CLASSES = new Set([
+  'bench', 'chair', 'couch', 'dining table', 'bed', 'potted plant',
+  'fire hydrant', 'stop sign', 'parking meter', 'suitcase', 'backpack'
 ]);
 
-function filterCocoPredictions(preds) {
+const LOWER_PATH_REQUIRED_CLASSES = new Set([
+  'chair', 'couch', 'dining table', 'bed', 'potted plant', 'suitcase', 'backpack'
+]);
+
+function filterCocoPredictions(preds, frameWidth = 480, frameHeight = 360) {
   return (preds || []).filter((p) => {
-    const threshold = HIGH_PRIORITY_VISION_CLASSES.has(p.class)
-      ? 0.26
-      : DAY_TO_DAY_OBJECT_CLASSES.has(p.class)
-        ? 0.30
-        : 0.36;
-    return p.score >= threshold;
+    if (DYNAMIC_THREAT_VISION_CLASSES.has(p.class)) {
+      return p.score >= 0.45;
+    }
+    if (STATIC_OBSTACLE_VISION_CLASSES.has(p.class)) {
+      if (p.score < 0.58) return false;
+      if (LOWER_PATH_REQUIRED_CLASSES.has(p.class)) {
+        const [, y, , h] = p.bbox || [0, 0, 0, 0];
+        const bottomNorm = (y + h) / Math.max(1, frameHeight);
+        if (bottomNorm < 0.60) return false;
+      }
+      return true;
+    }
+    return false;
   });
 }
 
@@ -828,8 +886,8 @@ async function processSingleImage() {
   ctx.drawImage(els.uploadedImg, 0, 0, els.canvas.width, els.canvas.height);
   let cocoPreds = [];
   if (state.cocoModel) {
-    const rawCoco = await state.cocoModel.detect(els.canvas, 20, 0.26);
-    cocoPreds = filterCocoPredictions(rawCoco);
+    const rawCoco = await state.cocoModel.detect(els.canvas, 20, 0.40);
+    cocoPreds = filterCocoPredictions(rawCoco, els.canvas.width, els.canvas.height);
   }
   let segCtx = null;
   if (settings.segmentationEnabled && sceneSegmenter.ready) {
@@ -838,7 +896,10 @@ async function processSingleImage() {
   const mergedObstacles = mergeDetections(cocoPreds, segCtx, els.canvas.width, els.canvas.height);
   const hazards = wallDetector.detectSingleImage(els.canvas, els.canvas.width, els.canvas.height, mergedObstacles, { segCtx });
   state.lastDetections = [...mergedObstacles, ...hazards];
-  const decision = riskEngine.update(state.lastDetections, els.canvas.width, els.canvas.height, performance.now(), segCtx);
+  const decision = riskEngine.update(state.lastDetections, els.canvas.width, els.canvas.height, performance.now(), segCtx, {
+    userMoving: true,
+    singleFrame: true
+  });
   drawOverlay(decision);
   applyDecisionOutput(decision, true);
 }
@@ -891,16 +952,33 @@ function runVisionCycle(now, segCtx) {
   if (!state.cocoModel || state.cocoBusy || els.video.readyState < 2) return;
   state.cocoBusy = true;
   state.lastCocoInferAt = now;
-  state.cocoModel.detect(els.video, 20, 0.26)
+  state.cocoModel.detect(els.video, 20, 0.40)
     .then((rawCoco) => {
       if (state.sourceMode === 'idle' || state.sourceMode === 'image') return;
-      const cocoPreds = filterCocoPredictions(rawCoco);
+      const frameW = els.canvas.width;
+      const frameH = els.canvas.height;
+      const cocoPreds = filterCocoPredictions(rawCoco, frameW, frameH);
       state.lastCocoPreds = cocoPreds;
+
+      const dynamicBoxes = cocoPreds
+        .filter((p) => DYNAMIC_THREAT_VISION_CLASSES.has(p.class))
+        .map((p) => p.bbox);
+      motionDetector.updateVisualMotion(els.video, frameW, frameH, performance.now(), dynamicBoxes);
+      const motionState = motionDetector.getState(performance.now());
+
       const latestSeg = sceneSegmenter.latestContext || segCtx;
-      const mergedObstacles = mergeDetections(cocoPreds, latestSeg, els.canvas.width, els.canvas.height);
-      const hazards = wallDetector.detect(els.video, els.canvas.width, els.canvas.height, mergedObstacles, { segCtx: latestSeg });
+      const mergedObstacles = mergeDetections(cocoPreds, latestSeg, frameW, frameH);
+      const hazards = wallDetector.detect(els.video, frameW, frameH, mergedObstacles, { segCtx: latestSeg });
       state.lastDetections = [...mergedObstacles, ...hazards];
-      if (wallDetector.viewBlocked && !state.paused && performance.now() - state.lastBlockedSpokenAt > 15000) {
+
+      const decision = riskEngine.update(state.lastDetections, frameW, frameH, performance.now(), latestSeg, {
+        userMoving: motionState.isMoving
+      });
+      if (!state.paused) {
+        applyDecisionOutput(decision, false, motionState);
+      }
+
+      if (wallDetector.viewBlocked && !state.paused && motionState.isMoving && performance.now() - state.lastBlockedSpokenAt > 15000) {
         state.lastBlockedSpokenAt = performance.now();
         audioVoice.speak('Camera view is blocked or too dark. Hold the phone at chest height, facing forward.', {
           priority: PRIORITY.STATUS,
@@ -923,27 +1001,37 @@ function loopFrame() {
 
   if (state.sourceMode === 'sim') {
     state.lastDetections = drawSimulatedCorridorFrame();
-    segCtx = {
-      segmentationActive: true,
-      sceneEnvironment: 'indoor',
-      zones: {
-        Left: { walkableRatio: 0.35, lowerWalkableRatio: 0.4, wallRatio: 0, barrierRatio: 0.1, roadRatio: 0, doorRatio: 0, stairsRatio: 0 },
-        Center: { walkableRatio: 0.45, lowerWalkableRatio: 0.5, wallRatio: 0, barrierRatio: 0.1, roadRatio: 0, doorRatio: 0, stairsRatio: 0 },
-        Right: { walkableRatio: 0.55, lowerWalkableRatio: 0.6, wallRatio: 0, barrierRatio: 0.05, roadRatio: 0, doorRatio: 0, stairsRatio: 0 }
-      },
-      wallZones: [],
-      roadZones: [],
-      stairsZones: [],
-      doorZones: [],
-      lowerWalkableCenter: 0.5
-    };
+    if (now - state.lastSimInferAt >= 200) {
+      state.lastSimInferAt = now;
+      segCtx = {
+        segmentationActive: true,
+        sceneEnvironment: 'indoor',
+        zones: {
+          Left: { walkableRatio: 0.35, lowerWalkableRatio: 0.4, wallRatio: 0, barrierRatio: 0.1, roadRatio: 0, doorRatio: 0, stairsRatio: 0 },
+          Center: { walkableRatio: 0.45, lowerWalkableRatio: 0.5, wallRatio: 0, barrierRatio: 0.1, roadRatio: 0, doorRatio: 0, stairsRatio: 0 },
+          Right: { walkableRatio: 0.55, lowerWalkableRatio: 0.6, wallRatio: 0, barrierRatio: 0.05, roadRatio: 0, doorRatio: 0, stairsRatio: 0 }
+        },
+        wallZones: [],
+        roadZones: [],
+        stairsZones: [],
+        doorZones: [],
+        lowerWalkableCenter: 0.5
+      };
+      const motionState = motionDetector.getState(now, { forceMoving: true });
+      const decision = riskEngine.update(state.lastDetections, els.canvas.width, els.canvas.height, now, segCtx, {
+        userMoving: motionState.isMoving
+      });
+      if (!state.paused) {
+        applyDecisionOutput(decision, false, motionState);
+      }
+    }
   } else if (els.video.readyState >= 2) {
     if (state.previewVisible) {
       ctx.drawImage(els.video, 0, 0, els.canvas.width, els.canvas.height);
     }
 
-    // Non-blocking object detection (~170ms) concurrent with semantic segmentation (~800ms)
-    if (now - state.lastCocoInferAt > 170 && !state.cocoBusy) {
+    // Non-blocking object detection (~180ms) concurrent with semantic segmentation (~800ms)
+    if (now - state.lastCocoInferAt > 180 && !state.cocoBusy) {
       runVisionCycle(now, segCtx);
     }
 
@@ -953,12 +1041,8 @@ function loopFrame() {
     }
   }
 
-  const decision = riskEngine.update(state.lastDetections, els.canvas.width, els.canvas.height, now, segCtx);
-  if (state.previewVisible) {
-    drawOverlay(decision);
-  }
-  if (!state.paused) {
-    applyDecisionOutput(decision, false);
+  if (state.previewVisible && riskEngine.latestDecision) {
+    drawOverlay(riskEngine.latestDecision);
   }
 
   state.rafId = requestAnimationFrame(loopFrame);
@@ -981,6 +1065,7 @@ function drawOverlay(decision) {
 
   const drawOrder = [...decision.tracks].sort((a, b) => (a.label === 'wall' ? -1 : 1) - (b.label === 'wall' ? -1 : 1));
   for (const track of drawOrder) {
+    if (state.sourceMode === 'camera' && track.framesSeen < 2) continue;
     const [x, y, w, h] = track.bbox;
     const isFocused = decision.scanTarget && decision.scanTarget.id === track.id;
     const color =
@@ -995,7 +1080,8 @@ function drawOverlay(decision) {
     ctx.strokeRect(x, y, w, h);
 
     const distTag = track.distanceUncertain ? 'approx' : `${track.distanceMeters.toFixed(1)}m`;
-    const label = `${track.label} (${distTag})`;
+    const approachTag = track.approaching ? ' ⚠' : '';
+    const label = `${track.label} (${distTag})${approachTag}`;
     ctx.font = 'bold 12px system-ui, sans-serif';
     const textW = ctx.measureText(label).width + 10;
     ctx.fillStyle = color;
@@ -1011,10 +1097,16 @@ function updateBar(textEl, barEl, score) {
   barEl.className = `bar-fill ${score < 35 ? 'danger' : score < 70 ? 'caution' : 'safe'}`;
 }
 
-function applyDecisionOutput(decision, forceSpeak) {
+function applyDecisionOutput(decision, forceSpeak, motionState = null) {
   updateBar(els.leftScoreText, els.leftScoreBar, decision.corridors.Left);
   updateBar(els.centerScoreText, els.centerScoreBar, decision.corridors.Center);
   updateBar(els.rightScoreText, els.rightScoreBar, decision.corridors.Right);
+
+  if (els.motionBadge && motionState) {
+    els.motionBadge.textContent = motionState.isMoving
+      ? `Moving (${motionState.source})`
+      : 'Stationary';
+  }
 
   const isKannada = settings.language === 'kn-IN';
   const spokenMsg = isKannada ? decision.messageKn : decision.messageEn;
@@ -1028,7 +1120,7 @@ function applyDecisionOutput(decision, forceSpeak) {
   const objTags = decision.tracks
     .filter((t) => t.label !== 'wall')
     .slice(0, 4)
-    .map((t) => `${t.friendlyLabel} (${Math.round(t.distanceMeters)}m)`);
+    .map((t) => `${t.friendlyLabel} (${Math.round(t.distanceMeters)}m${t.approaching ? ' ⚠' : ''})`);
   const segTags = [];
   if (objTags.length) segTags.push(`Objects: ${objTags.join(', ')}`);
   if (decision.wallZones.length) segTags.push(`Walls: ${decision.wallZones.join('/')}`);
@@ -1052,9 +1144,11 @@ function applyDecisionOutput(decision, forceSpeak) {
     state.lastSpokenObstacleDist !== null &&
     state.lastSpokenObstacleDist - topTargetDist >= 0.75;
   const recentUserReply = now - state.lastUserCommandAt < 3500;
+  const navProtected = state.isSearchingRoute || now < state.routeAnnounceUntilMs;
+  const allowAlert = forceSpeak || (Boolean(decision.shouldAlert) && (!navProtected || decision.incomingThreat));
 
-  // Cooldown & Priority Voice System: only announce relevant, high-priority changes
-  if (decision.severity === 'danger') {
+  // Cooldown & Priority Voice System: silent when stationary (unless approaching threat) & minimal when moving
+  if (allowAlert && decision.severity === 'danger') {
     state.safeSinceMs = 0;
     state.announcedSafeAfterHazard = false;
     if (state.lastFeedbackSeverity !== 'danger' || targetChanged || forceSpeak) {
@@ -1069,7 +1163,7 @@ function applyDecisionOutput(decision, forceSpeak) {
     const spoke = audioVoice.speak(spokenMsg, {
       priority: PRIORITY.EMERGENCY,
       channel: 'obstacle',
-      minIntervalMs: meaningfulChange ? 2200 : 6500,
+      minIntervalMs: meaningfulChange ? 2500 : 7500,
       force: forceSpeak
     });
     if (spoke) {
@@ -1078,7 +1172,7 @@ function applyDecisionOutput(decision, forceSpeak) {
       state.lastSpokenObstacleKey = obstacleKey;
       state.lastSpokenObstacleDist = topTargetDist;
     }
-  } else if (decision.severity === 'caution') {
+  } else if (allowAlert && decision.severity === 'caution') {
     state.safeSinceMs = 0;
     state.announcedSafeAfterHazard = false;
 
@@ -1089,12 +1183,11 @@ function applyDecisionOutput(decision, forceSpeak) {
       state.lastFeedbackTargetId = topTargetId;
     }
 
-    const isCenterNotice = decision.action !== 'CAUTION';
-    if (!recentUserReply && (meaningfulChange || (isCenterNotice && now - audioVoice.lastSpokenAt > 12000))) {
+    if (!recentUserReply && (meaningfulChange || now - audioVoice.lastSpokenAt > 14000)) {
       const spoke = audioVoice.speak(spokenMsg, {
         priority: decision.priority === 'high' ? PRIORITY.DESCRIPTION : PRIORITY.OBSTACLE,
         channel: 'obstacle',
-        minIntervalMs: meaningfulChange ? 5000 : 12000,
+        minIntervalMs: meaningfulChange ? 6000 : 14000,
         force: forceSpeak
       });
       if (spoke) {
@@ -1110,7 +1203,7 @@ function applyDecisionOutput(decision, forceSpeak) {
     if (!state.safeSinceMs) state.safeSinceMs = now;
     if (!state.announcedSafeAfterHazard && now - state.safeSinceMs > 1500) {
       state.announcedSafeAfterHazard = true;
-      state.lastSpokenAction = 'CONTINUE';
+      state.lastSpokenAction = decision.action || 'CONTINUE';
       state.lastSpokenTargetId = null;
       state.lastSpokenObstacleKey = '';
       state.lastSpokenObstacleDist = null;
@@ -1122,7 +1215,7 @@ function applyDecisionOutput(decision, forceSpeak) {
     decision.severity !== 'danger' &&
     state.pendingNavPrompt &&
     !audioVoice.isSpeaking &&
-    Date.now() - state.pendingNavPrompt.createdAt < 12000
+    Date.now() - state.pendingNavPrompt.createdAt < 30000
   ) {
     const pending = state.pendingNavPrompt;
     state.pendingNavPrompt = null;
@@ -1200,6 +1293,9 @@ function handleDirectionUpdate(alignment) {
 
   const obstacleSev = riskEngine.latestDecision?.severity || 'safe';
   if (obstacleSev === 'danger') return;
+
+  // Never override the initial "Route ready..." confirmation with compass alignment chatter
+  if (now - state.routeStartedAt < 6500) return;
 
   // Do not contradict active obstacle avoidance ("Keep left/right") with routine straight/bear prompts
   const isRoutineAlignment = alignment.status === 'ON_TRACK' || alignment.status === 'BEAR_LEFT' || alignment.status === 'BEAR_RIGHT';
@@ -1292,6 +1388,12 @@ function handleRouteUpdate(info) {
 
   if (state.paused) return;
 
+  const nowPerf = performance.now();
+  if (info.stepIndex === 0) {
+    state.routeStartedAt = nowPerf;
+    state.routeAnnounceUntilMs = nowPerf + 6000;
+  }
+
   const place = info.destination.shortName;
   const dist = Math.round(info.route.distanceMeters);
   const firstInstruction = String((alignment ? alignment.spokenPrompt : stepText) || '').replace(/\.+$/, '');
@@ -1301,7 +1403,7 @@ function handleRouteUpdate(info) {
       : `Route ready. ${place} is ${dist} meters away, about ${mins} minutes. ${firstInstruction}.${weakGpsNote}`
     : `${stepText || firstInstruction}.${weakGpsNote}`;
 
-  if (!riskEngine.latestDecision || riskEngine.latestDecision.severity !== 'danger') {
+  if (!riskEngine.latestDecision?.incomingThreat) {
     audioVoice.speak(spoken, { priority: PRIORITY.NAVIGATION, channel: 'navigation', minIntervalMs: 1200, force: true });
   } else {
     state.pendingNavPrompt = { text: spoken, createdAt: Date.now() };
@@ -1309,79 +1411,83 @@ function handleRouteUpdate(info) {
 }
 
 async function interactiveNavigateSearch(query, { isNearest = false } = {}) {
-  // Automatically activate camera-based obstacle monitoring alongside GPS navigation (Part 3)
-  if (state.sourceMode === 'idle') {
-    await startCamera({ quietError: true });
-  }
+  state.isSearchingRoute = true;
+  try {
+    audioVoice.speak(`Searching for ${query}.`, { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true });
+    const searchRes = await navManager.searchCandidates(query);
 
-  audioVoice.speak(`Searching for ${query}.`, { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true });
-  const searchRes = await navManager.searchCandidates(query);
-
-  if (!searchRes.ok) {
-    if (searchRes.needsGps) {
+    if (!searchRes.ok) {
+      if (searchRes.needsGps) {
+        audioVoice.speak(
+          searchRes.permissionDenied
+            ? 'Location permission is required for GPS navigation. Camera obstacle alerts remain active.'
+            : 'GPS is unavailable right now. Camera obstacle alerts remain active.',
+          { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true }
+        );
+        return;
+      }
       audioVoice.speak(
-        searchRes.permissionDenied
-          ? 'Location permission is required for GPS navigation. Camera obstacle alerts remain active.'
-          : 'GPS is unavailable right now. Camera obstacle alerts remain active.',
+        'Destination search is unavailable offline. Camera obstacle detection continues offline.',
         { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true }
       );
       return;
     }
-    audioVoice.speak(
-      'Destination search is unavailable offline. Camera obstacle detection continues offline.',
-      { priority: PRIORITY.NAVIGATION, channel: 'navigation', force: true }
-    );
-    return;
-  }
 
-  const candidates = searchRes.results;
-  if (candidates.length === 0) {
-    state.pendingDialogue = { type: 'ASK_DESTINATION', createdAt: Date.now() };
-    audioVoice.armFollowUp(20000);
-    audioVoice.speak(`I could not find ${query}. Say another destination.`, {
-      priority: PRIORITY.NAVIGATION,
-      channel: 'navigation',
-      force: true,
-      onDone: () => audioVoice.armFollowUp(20000)
-    });
-    return;
-  }
-
-  const first = candidates[0];
-  const second = candidates[1];
-  const clearlyClosest =
-    candidates.length === 1 ||
-    isNearest ||
-    (Number.isFinite(first?.distanceMeters) &&
-      Number.isFinite(second?.distanceMeters) &&
-      first.distanceMeters <= 450 &&
-      second.distanceMeters >= first.distanceMeters * 2.2);
-
-  if (clearlyClosest) {
-    state.pendingDialogue = candidates.length > 1
-      ? { type: 'CHOOSE_DESTINATION', options: candidates, createdAt: Date.now() }
-      : null;
-    renderGeocodeChoices(candidates.length > 1 ? candidates : []);
-    await navManager.routeTo(first);
-    return;
-  }
-
-  renderGeocodeChoices(candidates);
-  state.pendingDialogue = { type: 'CHOOSE_DESTINATION', options: candidates, createdAt: Date.now() };
-  const promptParts = candidates.map((c, idx) => {
-    const distPart = Number.isFinite(c.distanceMeters) ? `, ${c.distanceMeters} meters` : '';
-    return `Option ${idx + 1}: ${c.shortName}${distPart}`;
-  });
-  audioVoice.armFollowUp(20000);
-  audioVoice.speak(
-    `Found ${candidates.length} places. ${promptParts.join('. ')}. Say option 1, option 2, or nearest.`,
-    {
-      priority: PRIORITY.NAVIGATION,
-      channel: 'navigation',
-      force: true,
-      onDone: () => audioVoice.armFollowUp(20000)
+    const candidates = searchRes.results;
+    if (candidates.length === 0) {
+      state.pendingDialogue = { type: 'ASK_DESTINATION', createdAt: Date.now() };
+      audioVoice.armFollowUp(20000);
+      audioVoice.speak(`I could not find ${query}. Say another destination.`, {
+        priority: PRIORITY.NAVIGATION,
+        channel: 'navigation',
+        force: true,
+        onDone: () => audioVoice.armFollowUp(20000)
+      });
+      return;
     }
-  );
+
+    const first = candidates[0];
+    const second = candidates[1];
+    const clearlyClosest =
+      candidates.length === 1 ||
+      isNearest ||
+      (Number.isFinite(first?.distanceMeters) &&
+        Number.isFinite(second?.distanceMeters) &&
+        first.distanceMeters <= 450 &&
+        second.distanceMeters >= first.distanceMeters * 2.2);
+
+    if (clearlyClosest) {
+      state.pendingDialogue = candidates.length > 1
+        ? { type: 'CHOOSE_DESTINATION', options: candidates, createdAt: Date.now() }
+        : null;
+      renderGeocodeChoices(candidates.length > 1 ? candidates : []);
+      await navManager.routeTo(first);
+      // Start camera after route search/announcement so object alerts never drown out the prompt
+      if (state.sourceMode === 'idle') {
+        await startCamera({ quietError: true });
+      }
+      return;
+    }
+
+    renderGeocodeChoices(candidates);
+    state.pendingDialogue = { type: 'CHOOSE_DESTINATION', options: candidates, createdAt: Date.now() };
+    const promptParts = candidates.map((c, idx) => {
+      const distPart = Number.isFinite(c.distanceMeters) ? `, ${c.distanceMeters} meters` : '';
+      return `Option ${idx + 1}: ${c.shortName}${distPart}`;
+    });
+    audioVoice.armFollowUp(20000);
+    audioVoice.speak(
+      `Found ${candidates.length} places. ${promptParts.join('. ')}. Say option 1, option 2, or nearest.`,
+      {
+        priority: PRIORITY.NAVIGATION,
+        channel: 'navigation',
+        force: true,
+        onDone: () => audioVoice.armFollowUp(20000)
+      }
+    );
+  } finally {
+    state.isSearchingRoute = false;
+  }
 }
 
 function tryResolveChoiceFromCommand(cmdText) {
@@ -1414,7 +1520,9 @@ function tryResolveChoiceFromCommand(cmdText) {
     const chosen = opts[idx];
     state.pendingDialogue = null;
     renderGeocodeChoices([]);
-    navManager.routeTo(chosen);
+    navManager.routeTo(chosen).then(() => {
+      if (state.sourceMode === 'idle') startCamera({ quietError: true });
+    });
     return true;
   }
   return false;
@@ -1433,6 +1541,9 @@ async function handleVoiceCommand(cmdInput) {
     }
 
     const intent = parseBestIntent(altList);
+    if (altList[0] && intent.type !== 'UNKNOWN' && intent.type !== 'EMPTY') {
+      els.assistantReplyLine.textContent = `Heard: "${altList[0]}"`;
+    }
     const isKannada = settings.language === 'kn-IN';
     const camActive = state.sourceMode !== 'idle';
 
@@ -1718,14 +1829,82 @@ function setPrivacyMode(enabled) {
   }
 }
 
+function saveEmergencyContactFrom(nameRaw, phoneRaw, allowCall, { speakFeedback = true, focusEl = null } = {}) {
+  const cleanName = sanitizeContactName(nameRaw);
+  const cleanPhone = sanitizePhoneNumber(phoneRaw);
+
+  if (allowCall && !cleanPhone) {
+    if (els.setupAllowCallCheck) els.setupAllowCallCheck.checked = false;
+    if (els.allowEmergencyCallToggle) els.allowEmergencyCallToggle.checked = false;
+    if (focusEl) focusEl.focus();
+    if (speakFeedback) {
+      audioVoice.speak('Please enter a valid emergency phone number first.', {
+        priority: PRIORITY.DESCRIPTION,
+        force: true
+      });
+    }
+    return false;
+  }
+
+  settings = saveSettings({
+    emergencyContactName: cleanName,
+    emergencyContactPhone: cleanPhone,
+    allowEmergencyCall: Boolean(allowCall && cleanPhone)
+  });
+  syncSettingsUI();
+
+  if (speakFeedback) {
+    const label = cleanName || cleanPhone;
+    const msg = settings.allowEmergencyCall
+      ? `Emergency contact ${label} saved and direct SOS calling is allowed.`
+      : cleanPhone
+        ? `Emergency contact ${label} saved. Direct SOS calling is turned off.`
+        : 'Emergency contact cleared.';
+    audioVoice.speak(msg, { priority: PRIORITY.DESCRIPTION, force: true });
+  }
+  return true;
+}
+
+function dialEmergencyNumber(phone) {
+  const cleanPhone = sanitizePhoneNumber(phone);
+  if (!cleanPhone || typeof document === 'undefined') return false;
+  try {
+    const link = document.createElement('a');
+    link.href = `tel:${cleanPhone}`;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
 async function triggerSos() {
   audioVoice.ensureAudioContext();
+  const phone = sanitizePhoneNumber(settings.emergencyContactPhone);
+  const canCall = Boolean(settings.allowEmergencyCall && phone);
+  const contactLabel = settings.emergencyContactName || phone;
+
+  // Trigger tel: immediately in the gesture/command turn before any async fetch
+  const callLaunched = canCall ? dialEmergencyNumber(phone) : false;
+
   const payload = {
     location: navManager.origin,
     activeDestination: state.activeRouteInfo?.destination?.name || null,
+    hasEmergencyContact: Boolean(phone),
+    callTriggered: callLaunched,
     note: 'Emergency SOS triggered by user'
   };
-  audioVoice.speak('Emergency SOS triggered. Location logged.', { priority: PRIORITY.EMERGENCY, force: true });
+
+  const spoken = callLaunched
+    ? `Emergency SOS triggered. Calling ${contactLabel}.`
+    : phone
+      ? 'Emergency SOS triggered. Direct calling is disabled in settings.'
+      : 'Emergency SOS triggered. Location logged.';
+  audioVoice.speak(spoken, { priority: PRIORITY.EMERGENCY, force: true });
+
   try {
     await fetch('/api/sos', {
       method: 'POST',
@@ -1845,6 +2024,28 @@ els.onlineSpeechToggle.addEventListener('change', async (e) => {
 els.fullVoiceSetupBtn.addEventListener('click', startVoiceNicknameSetup);
 els.voiceNicknameBtn.addEventListener('click', startVoiceNicknameSetup);
 els.confirmNicknameBtn.addEventListener('click', () => finalizeNickname(els.nicknameInput.value));
+els.saveSetupEmergencyBtn?.addEventListener('click', () => {
+  audioVoice.ensureAudioContext();
+  const phone = sanitizePhoneNumber(els.setupEmergencyPhoneInput?.value);
+  if (phone && els.setupAllowCallCheck) {
+    els.setupAllowCallCheck.checked = true;
+  }
+  saveEmergencyContactFrom(
+    els.setupEmergencyNameInput?.value,
+    els.setupEmergencyPhoneInput?.value,
+    Boolean(els.setupAllowCallCheck?.checked),
+    { speakFeedback: true, focusEl: els.setupEmergencyPhoneInput }
+  );
+});
+els.setupAllowCallCheck?.addEventListener('change', (e) => {
+  audioVoice.ensureAudioContext();
+  saveEmergencyContactFrom(
+    els.setupEmergencyNameInput?.value,
+    els.setupEmergencyPhoneInput?.value,
+    e.target.checked,
+    { speakFeedback: true, focusEl: els.setupEmergencyPhoneInput }
+  );
+});
 els.skipSetupBtn.addEventListener('click', () => {
   els.setupSection.hidden = true;
   state.setupStep = null;
@@ -1875,16 +2076,39 @@ els.segmentationToggle.addEventListener('change', async (e) => {
     await loadAiModels();
   }
 });
+els.allowEmergencyCallToggle?.addEventListener('change', (e) => {
+  audioVoice.ensureAudioContext();
+  saveEmergencyContactFrom(
+    els.settingsEmergencyNameInput?.value,
+    els.settingsEmergencyPhoneInput?.value,
+    e.target.checked,
+    { speakFeedback: true, focusEl: els.settingsEmergencyPhoneInput }
+  );
+});
+els.saveSettingsEmergencyBtn?.addEventListener('click', () => {
+  audioVoice.ensureAudioContext();
+  saveEmergencyContactFrom(
+    els.settingsEmergencyNameInput?.value,
+    els.settingsEmergencyPhoneInput?.value,
+    Boolean(els.allowEmergencyCallToggle?.checked),
+    { speakFeedback: true, focusEl: els.settingsEmergencyPhoneInput }
+  );
+});
 
 // Main assistant controls
-els.handsFreeStartBtn.addEventListener('click', toggleAssistantActivation);
+els.handsFreeStartBtn.addEventListener('click', () => {
+  ensureMotionPermissionFromGesture();
+  toggleAssistantActivation();
+});
 els.banner.addEventListener('click', (e) => {
   if (e.target.closest('button')) return;
+  ensureMotionPermissionFromGesture();
   audioVoice.ensureAudioContext();
   if (!settings.setupCompleted || !settings.nickname) return;
   audioVoice.interruptAndListen();
 });
 els.voiceCmdBtn.addEventListener('click', async () => {
+  ensureMotionPermissionFromGesture();
   audioVoice.ensureAudioContext();
   if (!settings.setupCompleted || !settings.nickname) {
     openSetupWizard({ speakWelcome: false });
@@ -1897,7 +2121,10 @@ els.repeatBtn.addEventListener('click', () => audioVoice.repeatLast());
 els.stopSpeakingBtn.addEventListener('click', () => audioVoice.silence());
 
 // Vision source controls
-els.startCamBtn.addEventListener('click', () => startCamera());
+els.startCamBtn.addEventListener('click', () => {
+  ensureMotionPermissionFromGesture();
+  startCamera();
+});
 els.stopCamBtn.addEventListener('click', stopActiveSource);
 els.previewToggleBtn.addEventListener('click', () => setPreviewVisible(!state.previewVisible));
 els.simToggleBtn.addEventListener('click', startDemoSimulation);
@@ -1912,12 +2139,14 @@ els.nextStepBtn.addEventListener('click', () => navManager.nextStep());
 
 els.routeForm.addEventListener('submit', (e) => {
   e.preventDefault();
+  ensureMotionPermissionFromGesture();
   audioVoice.ensureAudioContext();
   interactiveNavigateSearch(els.destInput.value);
 });
 
 document.querySelectorAll('.chip[data-query]').forEach((chip) => {
   chip.addEventListener('click', () => {
+    ensureMotionPermissionFromGesture();
     audioVoice.ensureAudioContext();
     const q = chip.getAttribute('data-query');
     els.destInput.value = q;
@@ -1947,9 +2176,11 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('online', updateNetworkBadge);
 window.addEventListener('offline', updateNetworkBadge);
 
-// Offline Service Worker Registration
+// Offline Service Worker Registration (bypass HTTP cache when checking sw.js updates)
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+    .then((reg) => reg.update().catch(() => {}))
+    .catch(() => {});
 }
 
 // Boot

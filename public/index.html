@@ -86,6 +86,7 @@
             <div>Microphone: <strong id="permMicStatus">Not checked</strong></div>
             <div>Camera: <strong id="permCamStatus">Not checked</strong></div>
             <div>Location: <strong id="permLocStatus">Not checked</strong></div>
+            <div>Phone Calls (SOS): <strong id="permCallStatus">Not configured</strong></div>
           </div>
           <div class="setup-row">
             <button id="requestPermsBtn" class="btn btn-primary" type="button">🔓 Grant Permissions</button>
@@ -110,6 +111,24 @@
               <button id="confirmNicknameBtn" class="btn btn-accent" type="button">Save Nickname</button>
             </div>
           </details>
+        </div>
+
+        <div class="setup-block">
+          <h3>4. Emergency Contact &amp; SOS Call Permission</h3>
+          <p class="status-text">Add an emergency contact saved locally on this device so triggering SOS directly opens a phone call to them.</p>
+          <div class="search-row">
+            <input id="setupEmergencyNameInput" type="text" maxlength="32" placeholder="Contact name (e.g. Mom)" aria-label="Emergency contact name" />
+          </div>
+          <div class="search-row">
+            <input id="setupEmergencyPhoneInput" type="tel" inputmode="tel" maxlength="20" placeholder="Phone number (e.g. +919876543210)" aria-label="Emergency contact phone number" />
+          </div>
+          <label class="switch-label">
+            <input id="setupAllowCallCheck" type="checkbox" />
+            <span>Allow SOS to directly call this emergency contact</span>
+          </label>
+          <div class="setup-row">
+            <button id="saveSetupEmergencyBtn" class="btn btn-primary" type="button">📞 Save &amp; Allow SOS Call</button>
+          </div>
         </div>
       </div>
     </section>
@@ -148,8 +167,20 @@
             <option value="kn-IN">ಕನ್ನಡ (Kannada)</option>
           </select>
         </label>
+        <label class="switch-label">
+          <input id="allowEmergencyCallToggle" type="checkbox" />
+          <span>Allow Direct SOS Phone Call</span>
+        </label>
       </div>
-      <div class="setup-row">
+      <div class="setup-block" style="margin-top:12px;">
+        <h3>Emergency SOS Contact</h3>
+        <div class="setup-row">
+          <input id="settingsEmergencyNameInput" type="text" maxlength="32" placeholder="Contact name (e.g. Mom)" aria-label="Emergency contact name in settings" style="flex:1;min-width:140px;background:var(--surface-2);border:1px solid var(--border);border-radius:11px;padding:9px 12px;color:var(--text);" />
+          <input id="settingsEmergencyPhoneInput" type="tel" inputmode="tel" maxlength="20" placeholder="Phone number (e.g. +919876543210)" aria-label="Emergency contact phone number in settings" style="flex:1;min-width:160px;background:var(--surface-2);border:1px solid var(--border);border-radius:11px;padding:9px 12px;color:var(--text);" />
+          <button id="saveSettingsEmergencyBtn" class="btn btn-primary" type="button">💾 Save Contact</button>
+        </div>
+      </div>
+      <div class="setup-row" style="margin-top:12px;">
         <button id="reopenSetupBtn" class="btn btn-secondary" type="button">✏️ Change Nickname / Re-run Setup</button>
       </div>
     </section>
@@ -157,6 +188,7 @@
     <!-- Live Status & Wake-Phrase Strip -->
     <section class="status-strip" aria-label="System State and Connectivity">
       <div class="status-chip">State: <strong id="appStateBadge">INITIALIZING</strong></div>
+      <div class="status-chip">Motion: <strong id="motionBadge">Stationary</strong></div>
       <div class="status-chip">Wake Name: <strong id="nicknameBadge">Not Set</strong></div>
       <div class="status-chip">Speech Mode: <strong id="speechModeBadge">Checking...</strong></div>
       <div class="status-chip">Network: <strong id="networkBadge">Checking...</strong></div>

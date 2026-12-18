@@ -19,7 +19,15 @@ const LOCAL_SEG_DIR = path.join(PUBLIC_DIR, 'models', 'segformer_ade20k');
 fs.mkdirSync(LOGS_DIR, { recursive: true });
 
 app.use(express.json({ limit: '2mb' }));
-app.use(express.static(PUBLIC_DIR));
+app.use(express.static(PUBLIC_DIR, {
+  setHeaders: (res, filePath) => {
+    if (/\.(?:html|js|css)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
+  }
+}));
 
 // Serve browser-ready TFJS, COCO-SSD, and ONNX Runtime Web bundles from node_modules
 app.use('/vendor/tfjs', express.static(path.join(ROOT_DIR, 'node_modules', '@tensorflow', 'tfjs', 'dist')));

@@ -149,122 +149,23 @@ const SEMANTIC_OBSTACLE_MAP = new Map([
   [ADE_LABELS.COLUMN, 'pillar'],
   [ADE_LABELS.RAILING, 'railing'],
   [ADE_LABELS.BANNISTER, 'railing'],
-  [ADE_LABELS.WINDOWPANE, 'glass window'],
-  [ADE_LABELS.RADIATOR, 'radiator'],
 
-  // Vehicles & street objects
+  // Vehicles & street poles/trees
   [ADE_LABELS.CAR, 'car'],
   [ADE_LABELS.VAN, 'car'],
   [ADE_LABELS.BUS, 'bus'],
   [ADE_LABELS.TRUCK, 'truck'],
   [ADE_LABELS.MINIBIKE, 'motorcycle'],
   [ADE_LABELS.BICYCLE, 'bicycle'],
-  [ADE_LABELS.TRAFFIC_LIGHT, 'traffic light'],
-  [ADE_LABELS.SIGNBOARD, 'stop sign'],
   [ADE_LABELS.POLE, 'pole'],
   [ADE_LABELS.STREETLIGHT, 'pole'],
   [ADE_LABELS.TREE, 'tree'],
-  [ADE_LABELS.PALM, 'tree'],
-  [ADE_LABELS.ASHCAN, 'trash bin'],
-  [ADE_LABELS.BOOTH, 'booth'],
-  [ADE_LABELS.FOUNTAIN, 'fountain'],
-  [ADE_LABELS.ROCK, 'rock'],
-  [ADE_LABELS.SCULPTURE, 'sculpture'],
-  [ADE_LABELS.BARREL, 'barrel'],
-
-  // Furniture & large indoor fixtures
-  [ADE_LABELS.BENCH, 'bench'],
-  [ADE_LABELS.SEAT, 'bench'],
-  [ADE_LABELS.CHAIR, 'chair'],
-  [ADE_LABELS.ARMCHAIR, 'chair'],
-  [ADE_LABELS.SWIVEL_CHAIR, 'chair'],
-  [ADE_LABELS.STOOL, 'stool'],
-  [ADE_LABELS.SOFA, 'couch'],
-  [ADE_LABELS.OTTOMAN, 'ottoman'],
-  [ADE_LABELS.TABLE, 'dining table'],
-  [ADE_LABELS.DESK, 'desk'],
-  [ADE_LABELS.COFFEE_TABLE, 'coffee table'],
-  [ADE_LABELS.POOL_TABLE, 'dining table'],
-  [ADE_LABELS.COUNTER, 'counter'],
-  [ADE_LABELS.COUNTERTOP, 'counter'],
-  [ADE_LABELS.KITCHEN_ISLAND, 'counter'],
-  [ADE_LABELS.BAR, 'counter'],
-  [ADE_LABELS.BED, 'bed'],
-  [ADE_LABELS.CRADLE, 'bed'],
-  [ADE_LABELS.CABINET, 'cabinet'],
-  [ADE_LABELS.SHELF, 'shelf'],
-  [ADE_LABELS.BOOKCASE, 'shelf'],
-  [ADE_LABELS.WARDROBE, 'wardrobe'],
-  [ADE_LABELS.CHEST_OF_DRAWERS, 'cabinet'],
-  [ADE_LABELS.BUFFET, 'cabinet'],
-  [ADE_LABELS.FIREPLACE, 'fireplace'],
-
-  // Appliances & bathroom/kitchen fixtures
-  [ADE_LABELS.REFRIGERATOR, 'refrigerator'],
-  [ADE_LABELS.OVEN, 'oven'],
-  [ADE_LABELS.STOVE, 'stove'],
-  [ADE_LABELS.MICROWAVE, 'microwave'],
-  [ADE_LABELS.DISHWASHER, 'dishwasher'],
-  [ADE_LABELS.WASHER, 'washer'],
-  [ADE_LABELS.SINK, 'sink'],
-  [ADE_LABELS.TOILET, 'toilet'],
-  [ADE_LABELS.BATHTUB, 'bathtub'],
-  [ADE_LABELS.SHOWER, 'shower'],
-  [ADE_LABELS.ARCADE_MACHINE, 'machine'],
-
-  // Screens, electronics & lighting
-  [ADE_LABELS.TELEVISION, 'tv'],
-  [ADE_LABELS.MONITOR, 'monitor'],
-  [ADE_LABELS.CRT_SCREEN, 'monitor'],
-  [ADE_LABELS.SCREEN, 'tv'],
-  [ADE_LABELS.COMPUTER, 'laptop'],
-  [ADE_LABELS.LAMP, 'lamp'],
-  [ADE_LABELS.LIGHT, 'lamp'],
-  [ADE_LABELS.FAN, 'fan'],
-
-  // Common day-to-day items & clutter
-  [ADE_LABELS.BOTTLE, 'bottle'],
-  [ADE_LABELS.GLASS, 'cup'],
-  [ADE_LABELS.PLATE, 'plate'],
-  [ADE_LABELS.POT, 'pot'],
-  [ADE_LABELS.TRAY, 'tray'],
-  [ADE_LABELS.FOOD, 'food'],
-  [ADE_LABELS.BOOK, 'book'],
-  [ADE_LABELS.BOX, 'box'],
-  [ADE_LABELS.BASKET, 'basket'],
-  [ADE_LABELS.BAG, 'bag'],
-  [ADE_LABELS.CASE, 'suitcase'],
-  [ADE_LABELS.VASE, 'vase'],
-  [ADE_LABELS.CLOCK, 'clock'],
-  [ADE_LABELS.MIRROR, 'mirror'],
-  [ADE_LABELS.CURTAIN, 'curtain'],
-  [ADE_LABELS.BLIND, 'curtain'],
-  [ADE_LABELS.PLANT, 'potted plant'],
-  [ADE_LABELS.FLOWER, 'potted plant'],
-  [ADE_LABELS.TOWEL, 'towel'],
-  [ADE_LABELS.BLANKET, 'blanket'],
-  [ADE_LABELS.PILLOW, 'pillow'],
-  [ADE_LABELS.BALL, 'sports ball'],
-  [ADE_LABELS.PLAYTHING, 'toy'],
-  [ADE_LABELS.APPAREL, 'clothing'],
-  [ADE_LABELS.PAINTING, 'painting'],
-  [ADE_LABELS.POSTER, 'poster'],
-  [ADE_LABELS.BULLETIN_BOARD, 'board']
-]);
-
-const SMALL_ITEM_LABELS = new Set([
-  'bottle', 'cup', 'plate', 'pot', 'tray', 'food', 'book', 'vase', 'clock',
-  'pillow', 'towel', 'sports ball', 'toy', 'pole', 'traffic light', 'step', 'fan', 'bag'
+  [ADE_LABELS.PALM, 'tree']
 ]);
 
 const PRIORITY_SEMANTIC_LABELS = new Set([
   'stairs', 'escalator', 'step', 'door', 'person', 'car', 'bus', 'truck',
   'motorcycle', 'bicycle', 'pillar', 'fence', 'railing', 'puddle'
-]);
-
-// Wall-hung / decorative items that should not emit walking obstacle boxes unless large & low
-const DECORATIVE_WALL_LABELS = new Set([
-  'painting', 'poster', 'board', 'clock', 'mirror', 'curtain', 'lamp', 'glass window'
 ]);
 
 const WALKABLE_IDS = new Set([
@@ -511,21 +412,16 @@ export class SceneSegmenter {
 
       const zoneDetections = [];
       for (const [label, acc] of objAccum.entries()) {
-        // Require coherent obstacle mass so isolated single-pixel noise is ignored
+        // Require coherent obstacle mass so isolated pixel noise is ignored
         const isStair = label === 'stairs' || label === 'escalator' || label === 'step';
+        const isDoor = label === 'door';
         if (isStair && acc.maxY < Math.floor(outH * 0.45)) continue;
-        if (DECORATIVE_WALL_LABELS.has(label) && acc.maxY < Math.floor(outH * 0.72)) continue;
-        const minPixels = isStair
-          ? 24
-          : SMALL_ITEM_LABELS.has(label)
-            ? 10
-            : PRIORITY_SEMANTIC_LABELS.has(label)
-              ? 18
-              : 18;
+        if (!isDoor && acc.maxY < Math.floor(outH * 0.48)) continue;
+        const minPixels = isStair || isDoor || label === 'pole' ? 28 : 42;
         if (acc.count < minPixels) continue;
         zoneDetections.push({
           class: label,
-          score: Number(Math.min(0.9, 0.56 + acc.count / 220).toFixed(2)),
+          score: Number(Math.min(0.92, 0.56 + acc.count / 240).toFixed(2)),
           normBbox: [
             acc.minX / outW,
             acc.minY / outH,

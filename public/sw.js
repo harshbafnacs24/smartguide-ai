@@ -2,7 +2,7 @@
 // Caches app shell, local AI libraries, and local model weights for offline obstacle detection.
 // Online-only APIs (/api/geocode, /api/route) are never falsely cached as live results.
 
-const CACHE_NAME = 'smartguide-offline-v10';
+const CACHE_NAME = 'smartguide-offline-v13';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -14,6 +14,7 @@ const PRECACHE_URLS = [
   '/js/wakeWord.js',
   '/js/audioVoice.js',
   '/js/riskEngine.js',
+  '/js/motionDetector.js',
   '/js/wallDetector.js',
   '/js/sceneSegmentation.js',
   '/js/navigation.js',
@@ -74,9 +75,9 @@ self.addEventListener('fetch', (event) => {
       return;
     }
 
-    // Network-first for app shell & JS/CSS so updates apply immediately when online
+    // Network-first (bypassing browser HTTP cache) for app shell & JS/CSS so updates apply immediately when online
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request, { cache: 'no-store' })
         .then((res) => {
           if (res && res.ok && event.request.method === 'GET') {
             const copy = res.clone();

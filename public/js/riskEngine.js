@@ -168,11 +168,15 @@ const FRIENDLY_NAMES = {
 };
 
 const VEHICLE_CLASSES = new Set(['car', 'bus', 'truck', 'motorcycle', 'bicycle', 'train']);
+const DYNAMIC_THREAT_CLASSES = new Set(['person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck', 'train', 'dog', 'animal']);
 const STAIR_CLASSES = new Set(['stairs', 'escalator', 'step']);
 const DOOR_CLASSES = new Set(['door']);
 
-// Small tabletop, handheld, or wall-mounted items: tracked & queryable,
-// but suppressed from proactive walking alerts unless directly blocking floor path at close range.
+// Static furniture / background items: only relevant when in lower walking path and user is moving
+const STATIC_FURNITURE_CLASSES = new Set([
+  'bench', 'chair', 'couch', 'dining table', 'bed', 'potted plant', 'suitcase', 'backpack'
+]);
+
 const BACKGROUND_ITEM_CLASSES = new Set([
   'bottle', 'cup', 'wine glass', 'fork', 'knife', 'spoon', 'bowl', 'plate', 'pot', 'tray',
   'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'food',
@@ -274,48 +278,63 @@ export class RiskEngine {
     return bottomNorm >= 0.48;
   }
 
-  isProactivelyRelevant(label, zone, distanceMeters, inLowerPath, approaching, ttcSeconds) {
+  isProactivelyRelevant(label, zone, distanceMeters, inLowerPath, approaching, ttcSeconds, movingTowardCenter = false) {
+    if (BACKGROUND_ITEM_CLASSES.has(label)) {
+      return false;
+    }
     if (STAIR_CLASSES.has(label)) {
       return zone === 'Center' && distanceMeters <= 2.6;
     }
     if (VEHICLE_CLASSES.has(label)) {
-      return zone === 'Center' ? distanceMeters <= 3.6 : (distanceMeters <= 2.2 || (approaching && ttcSeconds <= 3.0));
+      return zone === 'Center'
+        ? distanceMeters <= 3.2
+        : (approaching && ttcSeconds <= 3.2 && (movingTowardCenter || distanceMeters <= 2.8));
+    }
+    if (DYNAMIC_THREAT_CLASSES.has(label)) {
+      if (approaching && ttcSeconds <= 3.2 && (zone === 'Center' || movingTowardCenter || distanceMeters <= 2.6)) {
+        return true;
+      }
+      return zone === 'Center' && distanceMeters <= 2.0;
     }
     if (label === 'pothole' || label === 'puddle') {
-      return zone === 'Center' && distanceMeters <= 2.4;
+      return zone === 'Center' && distanceMeters <= 2.2;
     }
     if (DOOR_CLASSES.has(label)) {
-      return zone === 'Center' && distanceMeters <= 2.45;
-    }
-    if (BACKGROUND_ITEM_CLASSES.has(label)) {
-      // Tabletop / desk / wall-hung items do not trigger walking alerts (tracked for scene queries & overlay)
+      // Doors are tracked & queryable, not proactively alerted as walking threats
       return false;
     }
     if (label === 'wall') {
-      return zone === 'Center' && distanceMeters <= 1.8;
+      return zone === 'Center' && distanceMeters <= 1.5;
+    }
+    if (STATIC_FURNITURE_CLASSES.has(label) && !inLowerPath) {
+      return false;
     }
     if (zone === 'Center') {
-      return distanceMeters <= 2.1 || (approaching && ttcSeconds <= 3.0);
+      return distanceMeters <= 1.55;
     }
-    // Side objects: speak only if close brush risk or actively approaching
-    return distanceMeters <= 0.8 || (approaching && ttcSeconds <= 2.5);
+    // Side static obstacles are not proactively voiced unless right on the center path
+    return false;
   }
 
   update(rawDetections, frameWidth, frameHeight, nowMs = performance.now(), sceneContext = null, options = {}) {
     this.latestSceneContext = sceneContext;
+    const userMoving = options.userMoving !== undefined ? Boolean(options.userMoving) : true;
     const matchedTracks = [];
     const usedPrev = new Set();
+    const frameArea = Math.max(1, frameWidth * frameHeight);
+    const maxMatchPx = Math.max(115, frameWidth * 0.24);
 
     for (const det of rawDetections) {
       const [x, y, w, h] = det.bbox;
       const cx = x + w / 2;
       const cy = y + h / 2;
+      const normArea = (w * h) / frameArea;
       const { distanceMeters: rawDist, distanceUncertain } = this.estimateDistance(det, frameWidth, frameHeight);
       const zone = this.getCorridorZone(det.bbox, frameWidth);
       const inLowerPath = this.isInLowerWalkingPath(det.bbox, frameHeight);
 
       let bestPrev = null;
-      let bestDistPx = 115;
+      let bestDistPx = maxMatchPx;
       for (const prev of this.tracks) {
         if (usedPrev.has(prev.id) || prev.label !== det.class) continue;
         const dPx = Math.hypot(cx - prev.cx, cy - prev.cy);
@@ -329,22 +348,60 @@ export class RiskEngine {
       let framesSeen = 1;
       let closingSpeed = 0;
       let smoothedDist = rawDist;
+      let history = [];
 
       if (bestPrev) {
         usedPrev.add(bestPrev.id);
         id = bestPrev.id;
         framesSeen = bestPrev.framesSeen + 1;
-        const dtSec = Math.max(0.05, (nowMs - bestPrev.lastSeenMs) / 1000);
-        smoothedDist = Number((bestPrev.distanceMeters * 0.68 + rawDist * 0.32).toFixed(2));
-        const rawClosing = (bestPrev.distanceMeters - smoothedDist) / dtSec;
-        closingSpeed = Number((bestPrev.closingSpeed * 0.65 + rawClosing * 0.35).toFixed(2));
+        smoothedDist = Number((bestPrev.distanceMeters * 0.45 + rawDist * 0.55).toFixed(2));
+        history = (bestPrev.history || []).filter((hItem) => nowMs - hItem.t <= 2000);
       } else {
         this.nextTrackId += 1;
       }
 
-      const approaching = framesSeen >= 2 && closingSpeed > 0.25;
+      history.push({ t: nowMs, dist: smoothedDist, area: normArea, cx });
+      if (history.length > 8) history.shift();
+
+      // Measure sustained approach over a 450ms-1500ms lookback window to eliminate single-frame bbox jitter
+      let ref = null;
+      for (let i = 0; i < history.length - 1; i++) {
+        const ageMs = nowMs - history[i].t;
+        if (ageMs >= 450 && ageMs <= 1600) {
+          ref = history[i];
+          break;
+        }
+      }
+      if (!ref && history.length >= 2 && nowMs - history[0].t >= 350) {
+        ref = history[0];
+      }
+
+      const isDynamic = DYNAMIC_THREAT_CLASSES.has(det.class);
+      let approaching = false;
+      let movingTowardCenter = false;
+
+      if (isDynamic && framesSeen >= 3 && ref) {
+        const dtLookback = Math.max(0.35, (nowMs - ref.t) / 1000);
+        const distDrop = ref.dist - smoothedDist;
+        const areaGrowth = (normArea - ref.area) / Math.max(0.0005, ref.area);
+        const sustainedClosing = distDrop / dtLookback;
+
+        if (
+          (zone === 'Left' && cx > ref.cx + frameWidth * 0.025) ||
+          (zone === 'Right' && cx < ref.cx - frameWidth * 0.025) ||
+          zone === 'Center'
+        ) {
+          movingTowardCenter = true;
+        }
+
+        if (sustainedClosing >= 0.45 && distDrop >= 0.25 && areaGrowth >= 0.14) {
+          approaching = true;
+          closingSpeed = Number(Math.min(15, sustainedClosing).toFixed(2));
+        }
+      }
+
       const ttcSeconds = approaching
-        ? Number(Math.min(99, smoothedDist / closingSpeed).toFixed(1))
+        ? Number(Math.min(99, smoothedDist / Math.max(0.2, closingSpeed)).toFixed(1))
         : 99.0;
 
       const proactiveRelevant = this.isProactivelyRelevant(
@@ -353,7 +410,8 @@ export class RiskEngine {
         smoothedDist,
         inLowerPath,
         approaching,
-        ttcSeconds
+        ttcSeconds,
+        movingTowardCenter
       );
 
       const { riskLevel, riskScore } = this.scoreRisk(
@@ -365,7 +423,9 @@ export class RiskEngine {
         det.class,
         proactiveRelevant,
         framesSeen,
-        Boolean(options.skipHysteresis || options.singleFrame)
+        Boolean(options.skipHysteresis || options.singleFrame),
+        approaching,
+        userMoving
       );
 
       matchedTracks.push({
@@ -378,8 +438,11 @@ export class RiskEngine {
         cy,
         zone,
         inLowerPath,
+        isDynamic,
+        movingTowardCenter,
         proactiveRelevant,
         framesSeen,
+        history,
         distanceMeters: smoothedDist,
         distanceUncertain: distanceUncertain || (typeof det.distanceHint !== 'number' && framesSeen < 2),
         closingSpeed,
@@ -399,63 +462,79 @@ export class RiskEngine {
       if (!activeIds.has(id)) this.announcedTrackIds.delete(id);
     }
 
-    const rawDecision = this.evaluateDecision(matchedTracks, nowMs, sceneContext, options);
+    const rawDecision = this.evaluateDecision(matchedTracks, nowMs, sceneContext, { ...options, userMoving });
     const stabilized = options.skipHysteresis ? rawDecision : this.stabilize(rawDecision, nowMs);
     this.latestDecision = stabilized;
     return stabilized;
   }
 
-  scoreRisk(distanceMeters, ttcSeconds, zone, confidence, inLowerPath, label, proactiveRelevant = true, framesSeen = 2, skipTemporalGate = false) {
+  scoreRisk(
+    distanceMeters,
+    ttcSeconds,
+    zone,
+    confidence,
+    inLowerPath,
+    label,
+    proactiveRelevant = true,
+    framesSeen = 2,
+    skipTemporalGate = false,
+    approaching = false,
+    userMoving = true
+  ) {
     // Side walls never cause CAUTION or DANGER; they only lower corridor scores
     if (label === 'wall' && zone !== 'Center') {
-      return { riskLevel: 'SAFE', riskScore: 0.15 };
+      return { riskLevel: 'SAFE', riskScore: 0.12 };
     }
 
-    // Small background/tabletop items that are not on the floor path never elevate risk
     if (BACKGROUND_ITEM_CLASSES.has(label) && !proactiveRelevant) {
       return { riskLevel: 'SAFE', riskScore: 0.08 };
     }
 
-    // Require 2-frame confirmation on live video for non-vehicle objects so 1-frame flickers stay calm
-    const temporallyConfirmed = skipTemporalGate || framesSeen >= 2 || VEHICLE_CLASSES.has(label);
+    // Require 2-frame confirmation on live video so 1-frame flickers stay calm
+    const temporallyConfirmed = skipTemporalGate || framesSeen >= 2;
     if (!temporallyConfirmed) {
-      return { riskLevel: 'SAFE', riskScore: 0.25 };
+      return { riskLevel: 'SAFE', riskScore: 0.2 };
     }
 
-    // Center zone DANGER: <= 0.9 m or imminent TTC <= 1.5 s
+    // When user is stationary, only actively approaching dynamic threats elevate to DANGER
+    if (!userMoving) {
+      if (approaching && DYNAMIC_THREAT_CLASSES.has(label) && ttcSeconds <= 3.2) {
+        return { riskLevel: 'DANGER', riskScore: 0.94 };
+      }
+      return { riskLevel: 'SAFE', riskScore: 0.12 };
+    }
+
+    // Moving user: Center zone threats
     if (zone === 'Center') {
       if (STAIR_CLASSES.has(label) && distanceMeters <= 2.6) {
         return { riskLevel: 'DANGER', riskScore: 0.96 };
       }
-      if (!DOOR_CLASSES.has(label) && (distanceMeters <= 0.9 || ttcSeconds <= 1.5)) {
+      if (approaching && DYNAMIC_THREAT_CLASSES.has(label) && ttcSeconds <= 2.8) {
         return { riskLevel: 'DANGER', riskScore: 0.95 };
       }
-      if (DOOR_CLASSES.has(label) && distanceMeters <= 2.45) {
-        return { riskLevel: 'CAUTION', riskScore: 0.52 };
+      if (VEHICLE_CLASSES.has(label) && distanceMeters <= 3.2) {
+        return { riskLevel: 'DANGER', riskScore: 0.95 };
       }
-      const cautionCutoff = VEHICLE_CLASSES.has(label) ? 3.2 : label === 'wall' ? 1.6 : 2.0;
-      if (distanceMeters <= cautionCutoff || ttcSeconds <= 3.0) {
-        const base = Math.max(0.42, Math.min(0.75, (cautionCutoff + 0.35 - distanceMeters) / 2.0));
-        const adjusted = label === 'wall' ? base * 0.85 : base;
-        return { riskLevel: 'CAUTION', riskScore: Number(adjusted.toFixed(2)) };
+      if (!DOOR_CLASSES.has(label) && distanceMeters <= 1.05) {
+        return { riskLevel: 'DANGER', riskScore: 0.92 };
+      }
+      const cautionCutoff = label === 'person' ? 2.0 : label === 'wall' ? 1.5 : 1.55;
+      if (proactiveRelevant && distanceMeters <= cautionCutoff) {
+        const base = Math.max(0.45, Math.min(0.75, (cautionCutoff + 0.35 - distanceMeters) / 1.8));
+        return { riskLevel: 'CAUTION', riskScore: Number(base.toFixed(2)) };
       }
       return { riskLevel: 'SAFE', riskScore: 0.1 };
     }
 
-    // Side objects: DANGER only if <= 0.5 m and not a wall/door
-    if (distanceMeters <= 0.5 && label !== 'wall' && !DOOR_CLASSES.has(label)) {
-      return { riskLevel: 'DANGER', riskScore: 0.85 };
+    // Side dynamic objects actively approaching into user
+    if (approaching && DYNAMIC_THREAT_CLASSES.has(label) && ttcSeconds <= 2.8) {
+      return { riskLevel: 'DANGER', riskScore: 0.88 };
     }
 
-    const distRisk = Math.max(0, Math.min(1, (3.0 - distanceMeters) / 2.5));
-    const ttcRisk = ttcSeconds < 3.5 ? Math.max(0, Math.min(1, (3.5 - ttcSeconds) / 2.5)) : 0;
-    const pathWeight = inLowerPath ? 0.78 : 0.5;
-    const riskScore = Number(Math.min(0.68, (0.65 * distRisk + 0.35 * ttcRisk) * pathWeight * (0.7 + 0.3 * confidence)).toFixed(2));
-
-    // Only mark side objects as CAUTION when they are genuinely close/approaching/vehicle
-    const sideCautionDist = VEHICLE_CLASSES.has(label) ? 2.2 : 0.8;
-    const riskLevel = (proactiveRelevant && (distanceMeters <= sideCautionDist || ttcSeconds <= 2.5)) ? 'CAUTION' : 'SAFE';
-    return { riskLevel, riskScore };
+    const distRisk = Math.max(0, Math.min(1, (2.5 - distanceMeters) / 2.2));
+    const pathWeight = inLowerPath ? 0.65 : 0.4;
+    const riskScore = Number(Math.min(0.45, distRisk * pathWeight * (0.7 + 0.3 * confidence)).toFixed(2));
+    return { riskLevel: 'SAFE', riskScore };
   }
 
   stabilize(rawDecision, nowMs) {
@@ -487,8 +566,12 @@ export class RiskEngine {
       return this._stableDecision;
     }
 
-    // Escalation persists 280 ms; de-escalation or side-switching persists 900 ms
-    const requiredMs = nextRank > prevRank ? 280 : 900;
+    // Escalation persists 250 ms; calming to STATIONARY transitions quickly (200 ms); other de-escalation persists 900 ms
+    const requiredMs = nextRank > prevRank
+      ? 250
+      : rawDecision.action === 'STATIONARY'
+        ? 200
+        : 900;
     if (this._pendingKey !== rawKey) {
       this._pendingKey = rawKey;
       this._pendingSinceMs = nowMs;
@@ -504,6 +587,7 @@ export class RiskEngine {
       ...rawDecision,
       action: this._stableDecision.action,
       severity: this._stableDecision.severity,
+      shouldAlert: this._stableDecision.shouldAlert,
       overallRisk: this._stableDecision.overallRisk,
       messageEn: this._stableDecision.messageEn,
       messageKn: this._stableDecision.messageKn
@@ -511,6 +595,7 @@ export class RiskEngine {
   }
 
   evaluateDecision(tracks, nowMs, sceneContext, options = {}) {
+    const userMoving = options.userMoving !== undefined ? Boolean(options.userMoving) : true;
     const corridorPenalty = { Left: 0, Center: 0, Right: 0 };
     for (const t of tracks) {
       if (BACKGROUND_ITEM_CLASSES.has(t.label) && !t.proactiveRelevant) continue;
@@ -556,6 +641,15 @@ export class RiskEngine {
     // Filter proactive tracks so background clutter doesn't hijack decision/speech
     const proactiveTracks = tracks.filter((t) => t.proactiveRelevant);
 
+    // Incoming dynamic threat (e.g., person walking toward user, approaching car/bike/dog)
+    const incomingThreat = tracks.find(
+      (t) =>
+        DYNAMIC_THREAT_CLASSES.has(t.label) &&
+        t.approaching &&
+        t.ttcSeconds <= 3.2 &&
+        (t.zone === 'Center' || t.movingTowardCenter || t.distanceMeters <= 2.6)
+    ) || null;
+
     const centerThreat =
       proactiveTracks.find((t) => t.zone === 'Center' && t.label !== 'wall' && !DOOR_CLASSES.has(t.label) && t.riskLevel !== 'SAFE') ||
       proactiveTracks.find((t) => t.zone === 'Center' && !DOOR_CLASSES.has(t.label) && t.riskLevel !== 'SAFE') ||
@@ -566,8 +660,7 @@ export class RiskEngine {
       proactiveTracks.find((t) => t.riskLevel === 'CAUTION') ||
       null;
     const centerStairTrack = proactiveTracks.find((t) => STAIR_CLASSES.has(t.label) && t.zone === 'Center' && t.riskLevel !== 'SAFE') || null;
-    const centerDoorTrack = proactiveTracks.find((t) => DOOR_CLASSES.has(t.label) && t.zone === 'Center' && t.distanceMeters <= 2.45 && t.riskLevel !== 'SAFE') || null;
-    const top = proactiveTracks[0] || tracks[0] || null;
+    const top = incomingThreat || proactiveTracks[0] || tracks[0] || null;
     const minDist = top ? top.distanceMeters : null;
     const minTtc = proactiveTracks.reduce((acc, t) => Math.min(acc, t.ttcSeconds), 99);
 
@@ -581,45 +674,106 @@ export class RiskEngine {
         ? (stairsZones.has('Center') || Boolean(centerStairTrack))
         : (this._stairsCenterStreak >= 2 || (centerStairTrack && centerStairTrack.framesSeen >= 2));
 
-    let action = 'CONTINUE';
+    let action = userMoving ? 'CONTINUE' : 'STATIONARY';
     let severity = 'safe';
     let priority = 'normal';
     let uncertain = false;
-    let messageEn = 'Path clear.';
-    let messageKn = 'ಮುಂದೆ ದಾರಿ ಸುರಕ್ಷಿತವಾಗಿದೆ.';
+    let shouldAlert = false;
+    let messageEn = userMoving ? 'Path clear.' : 'Stationary — watching for approaching threats.';
+    let messageKn = userMoving ? 'ಮುಂದೆ ದಾರಿ ಸುರಕ್ಷಿತವಾಗಿದೆ.' : 'ನಿಂತಿದ್ದೀರಿ — ಸಮೀಪಿಸುವ ಅಪಾಯಗಳನ್ನು ಗಮನಿಸಲಾಗುತ್ತಿದೆ.';
 
     const centerVehicle = proactiveTracks.find(
-      (t) => t.zone === 'Center' && VEHICLE_CLASSES.has(t.label) && t.distanceMeters <= 3.4
+      (t) => t.zone === 'Center' && VEHICLE_CLASSES.has(t.label) && t.distanceMeters <= 3.2
     ) || null;
-    const hasSpecificCenterObject = centerThreat && centerThreat.label !== 'wall' && !DOOR_CLASSES.has(centerThreat.label) && centerThreat.distanceMeters <= 2.1;
+    const hasSpecificCenterObject = centerThreat && centerThreat.label !== 'wall' && !DOOR_CLASSES.has(centerThreat.label) && centerThreat.distanceMeters <= 1.9;
 
-    // Priority 1: Stairs / steps / escalator ahead (multi-frame confirmed)
-    if (stairsConfirmed) {
+    // When stationary, ONLY interrupt for an incoming dynamic threat (person/vehicle moving toward the user)
+    if (!userMoving) {
+      if (incomingThreat) {
+        severity = 'danger';
+        priority = 'emergency';
+        shouldAlert = true;
+        const obj = incomingThreat.friendlyLabel;
+        const dist = formatSpokenDistance(incomingThreat.distanceMeters);
+        if (incomingThreat.zone === 'Center') {
+          if (VEHICLE_CLASSES.has(incomingThreat.label)) {
+            action = 'STOP';
+            messageEn = `${obj} approaching ahead, ${dist}. Stop.`;
+          } else if (leftClearEnough && (!rightClearEnough || leftScore >= rightScore + 10)) {
+            action = 'KEEP LEFT';
+            messageEn = `${obj} approaching ahead, ${dist}. Keep left.`;
+          } else if (rightClearEnough && (!leftClearEnough || rightScore >= leftScore + 10)) {
+            action = 'KEEP RIGHT';
+            messageEn = `${obj} approaching ahead, ${dist}. Keep right.`;
+          } else {
+            action = 'STOP';
+            messageEn = `${obj} approaching ahead, ${dist}. Watch out.`;
+          }
+        } else {
+          const side = incomingThreat.zone.toLowerCase();
+          action = VEHICLE_CLASSES.has(incomingThreat.label) ? 'STOP' : 'CAUTION';
+          messageEn = `${obj} approaching from your ${side}, ${dist}.`;
+        }
+        messageKn = 'ಎಚ್ಚರಿಕೆ. ಮುಂದಿನಿಂದ ಅಪಾಯ ಸಮೀಪಿಸುತ್ತಿದೆ.';
+      }
+    }
+    // Priority 1 (Moving): Stairs / steps / escalator ahead (multi-frame confirmed)
+    else if (stairsConfirmed) {
       action = 'STOP';
       severity = 'danger';
       priority = 'emergency';
+      shouldAlert = true;
       const stairWord = centerStairTrack ? centerStairTrack.friendlyLabel : 'Stairs';
       const distStr = centerStairTrack ? `, ${formatSpokenDistance(centerStairTrack.distanceMeters)}` : '';
-      messageEn = `${stairWord} ahead${distStr}. Stop and check.`;
+      messageEn = `${stairWord} ahead${distStr}. Stop.`;
       messageKn = 'ಮುಂದೆ ಮೆಟ್ಟಿಲುಗಳಿವೆ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
     }
-    // Priority 2: Vehicle in center, or outdoor open road when no closer non-wall obstacle takes precedence
+    // Priority 2 (Moving): Incoming dynamic threat (person/vehicle heading into user)
+    else if (incomingThreat) {
+      severity = 'danger';
+      priority = 'emergency';
+      shouldAlert = true;
+      const obj = incomingThreat.friendlyLabel;
+      const dist = formatSpokenDistance(incomingThreat.distanceMeters);
+      if (incomingThreat.zone === 'Center') {
+        if (VEHICLE_CLASSES.has(incomingThreat.label)) {
+          action = 'STOP';
+          messageEn = `${obj} approaching, ${dist}. Stop.`;
+        } else if (leftClearEnough && (!rightClearEnough || leftScore >= rightScore + 10)) {
+          action = 'KEEP LEFT';
+          messageEn = `${obj} approaching, ${dist}. Keep left.`;
+        } else if (rightClearEnough && (!leftClearEnough || rightScore >= leftScore + 10)) {
+          action = 'KEEP RIGHT';
+          messageEn = `${obj} approaching, ${dist}. Keep right.`;
+        } else {
+          action = 'STOP';
+          messageEn = `${obj} approaching, ${dist}. Stop.`;
+        }
+      } else {
+        action = VEHICLE_CLASSES.has(incomingThreat.label) ? 'STOP' : 'CAUTION';
+        messageEn = `${obj} approaching on your ${incomingThreat.zone.toLowerCase()}, ${dist}.`;
+      }
+      messageKn = 'ಎಚ್ಚರಿಕೆ. ಸಮೀಪಿಸುತ್ತಿರುವ ಅಪಾಯ.';
+    }
+    // Priority 3 (Moving): Vehicle in center, or outdoor open road
     else if (centerVehicle || (roadZones.has('Center') && !hasSpecificCenterObject && !dangerTrack)) {
       action = 'STOP';
       severity = 'danger';
       priority = 'emergency';
+      shouldAlert = true;
       const obj = centerVehicle ? centerVehicle.friendlyLabel : 'Road';
       const dist = centerVehicle ? formatSpokenDistance(centerVehicle.distanceMeters) : 'ahead';
       messageEn = centerVehicle
-        ? `Stop. ${obj} ahead, ${dist}. Check for traffic.`
+        ? `Stop. ${obj} ahead, ${dist}.`
         : 'Road ahead. Stop and check.';
       messageKn = 'ಮುಂದೆ ರಸ್ತೆ ಅಥವಾ ವಾಹನ ಇದೆ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
     }
-    // Priority 3: Imminent Center DANGER (<= 0.9m or TTC <= 1.5s) or non-wall side DANGER (<= 0.5m)
-    else if (dangerTrack || (centerThreat && !DOOR_CLASSES.has(centerThreat.label) && centerThreat.distanceMeters <= 0.9)) {
+    // Priority 4 (Moving): Imminent Center DANGER (<= 1.05m)
+    else if (dangerTrack || (centerThreat && !DOOR_CLASSES.has(centerThreat.label) && centerThreat.distanceMeters <= 1.05)) {
       severity = 'danger';
       priority = 'emergency';
-      const blocker = (centerThreat && !DOOR_CLASSES.has(centerThreat.label) && centerThreat.distanceMeters <= 0.9)
+      shouldAlert = true;
+      const blocker = (centerThreat && !DOOR_CLASSES.has(centerThreat.label) && centerThreat.distanceMeters <= 1.05)
         ? centerThreat
         : dangerTrack;
       const obj = blocker.friendlyLabel;
@@ -627,19 +781,19 @@ export class RiskEngine {
 
       if (leftClearEnough && (!rightClearEnough || leftScore >= rightScore + 10)) {
         action = 'KEEP LEFT';
-        messageEn = `Stop. ${obj} ahead, ${dist}. Keep left.`;
-        messageKn = 'ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.';
+        messageEn = `${obj} ahead, ${dist}. Keep left.`;
+        messageKn = 'ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಎಡಕ್ಕೆ ಸರಿಯಿರಿ.';
       } else if (rightClearEnough && (!leftClearEnough || rightScore >= leftScore + 10)) {
         action = 'KEEP RIGHT';
-        messageEn = `Stop. ${obj} ahead, ${dist}. Keep right.`;
-        messageKn = 'ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.';
+        messageEn = `${obj} ahead, ${dist}. Keep right.`;
+        messageKn = 'ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ಬಲಕ್ಕೆ ಸರಿಯಿರಿ.';
       } else {
         action = 'STOP';
-        messageEn = `Stop. ${obj} ahead, ${dist}. Turn to find a way around.`;
-        messageKn = 'ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
+        messageEn = `Stop. ${obj} ahead, ${dist}.`;
+        messageKn = 'ನಿಲ್ಲಿ. ಮುಂದೆ ಅಡಚಣೆ ಇದೆ.';
       }
     }
-    // Priority 4: Specific Center CAUTION (obstacles & walls in front)
+    // Priority 5 (Moving): Close Center obstacle directly in path
     else if (
       centerThreat &&
       !DOOR_CLASSES.has(centerThreat.label) &&
@@ -648,6 +802,7 @@ export class RiskEngine {
     ) {
       severity = 'caution';
       priority = 'high';
+      shouldAlert = true;
       const obj = centerThreat.friendlyLabel;
       const dist = formatSpokenDistance(centerThreat.distanceMeters);
 
@@ -669,37 +824,9 @@ export class RiskEngine {
         messageKn = 'ಮುಂದೆ ಅಡಚಣೆ ಇದೆ. ನಿಧಾನವಾಗಿ ನಡೆಯಿರಿ.';
       }
     }
-    // Priority 5: Close doorway ahead in Center (informative guidance)
-    else if (centerDoorTrack) {
-      severity = 'caution';
-      priority = 'normal';
-      action = 'DOOR AHEAD';
-      const dist = `, ${formatSpokenDistance(centerDoorTrack.distanceMeters)}`;
-      messageEn = `Doorway ahead${dist}.`;
-      messageKn = 'ಮುಂದೆ ಬಾಗಿಲು ಇದೆ.';
-    }
-    // Priority 6: Relevant side caution (only close brush <= 0.8m, approaching, or nearby vehicle)
-    else if (cautionTrack && cautionTrack.label !== 'wall') {
-      severity = 'caution';
-      priority = 'normal';
-      action = 'CAUTION';
-      const side = cautionTrack.zone.toLowerCase();
-      const dist = formatSpokenDistance(cautionTrack.distanceMeters);
-      messageEn = `${cautionTrack.friendlyLabel} on your ${side}, ${dist}.`;
-      messageKn = side === 'left' ? 'ಎಡಭಾಗದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.' : 'ಬಲಭಾಗದಲ್ಲಿ ಅಡಚಣೆ ಇದೆ.';
-    }
-    // Priority 7: Only flag UNCERTAIN if an unidentifiable barrier blocks nearly the entire Center path
-    else if (seg && seg.lowerWalkableCenter < 0.04 && seg.zones.Center.barrierRatio >= 0.72 && !doorZones.has('Center')) {
-      uncertain = true;
-      severity = 'caution';
-      priority = 'high';
-      action = 'UNCERTAIN';
-      messageEn = 'Path uncertain. Stop and check.';
-      messageKn = 'ಮುಂದಿನ ದಾರಿ ಸ್ಪಷ್ಟವಾಗಿಲ್ಲ. ದಯವಿಟ್ಟು ನಿಲ್ಲಿ.';
-    }
 
     let scanTarget = null;
-    const scanPool = proactiveTracks.length > 0 ? proactiveTracks : tracks;
+    const scanPool = incomingThreat ? [incomingThreat] : proactiveTracks;
     if (scanPool.length > 0) {
       scanTarget = scanPool.find((t) => !this.announcedTrackIds.has(t.id)) || scanPool[0];
       if (nowMs - this.lastScanAdvanceMs > 3500 && scanTarget) {
@@ -713,6 +840,9 @@ export class RiskEngine {
       severity,
       priority,
       uncertain,
+      shouldAlert,
+      userMoving,
+      incomingThreat: Boolean(incomingThreat),
       messageEn: capitalize(messageEn),
       messageKn,
       corridors: { Left: leftScore, Center: centerScore, Right: rightScore },
